@@ -1,7 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { mkdir, readFile, writeFile, rename, rm } from "node:fs/promises";
 import { join } from "node:path";
-import { init } from "mathjax";
 import mermaid from "mermaid";
 import { createHighlighter, bundledLanguages, bundledLanguagesAlias } from "shiki";
 import type { BundledLanguage } from "shiki";
@@ -20,11 +19,6 @@ const diagramThemeVariables = {
     "#f87171", "#facc15", "#818cf8", "#a3e635", "#38bdf8", "#fb7185",
   ].map((color, slot) => `var(--mermaid-border-${slot},${color})`),
 };
-const mathSettings = {
-  loader: { load: ["input/tex", "output/chtml", "ui/safe"] },
-  chtml: { adaptiveCSS: true, fontURL: "./fonts" },
-};
-
 const aliases: Record<string, string> = { cmd: "bat", conf: "ini", "c++": "cpp", ssh: "ssh-config" };
 
 export async function createRenderers(cache: string, mermaidVersion: string) {
@@ -32,24 +26,7 @@ export async function createRenderers(cache: string, mermaidVersion: string) {
   mermaid.initialize(diagramSettings);
   const themes = { light: "github-light", dark: "github-dark" } as const;
   const highlighter = await createHighlighter({ themes: Object.values(themes), langs: [] });
-  let mathjax: ReturnType<typeof init> | undefined;
-  const mathCache = new Map<string, Promise<string>>();
   const loaded = new Set<BundledLanguage>();
-
-  async function renderMath(source: string, display: boolean) {
-    const mj = await (mathjax ??= init(mathSettings).then((instance) => {
-      // MathJax's Node entry point shares its output processor within the process.
-      instance.startup.output.clearCache();
-      return instance;
-    }));
-    const { adaptor } = mj.startup;
-    const node = await mj.tex2chtmlPromise(source, { display });
-    const [error] = adaptor.tags(node, "mjx-merror");
-    if (error) {
-      throw new Error(adaptor.getAttribute(error, "data-mjx-error") ?? "MathJax could not render this expression");
-    }
-    return `<span class="math ${display ? "math-display" : "math-inline"}">${adaptor.outerHTML(node)}</span>`;
-  }
 
   async function cachedDiagram(source: string) {
     const hash = createHash("sha256").update(JSON.stringify({
@@ -88,22 +65,6 @@ export async function createRenderers(cache: string, mermaidVersion: string) {
   }
 
   return {
-    math(source: string, display: boolean) {
-      const key = JSON.stringify([source, display]);
-      const cached = mathCache.get(key);
-      if (cached) return cached;
-      const result = renderMath(source, display);
-      mathCache.set(key, result);
-      if (mathCache.size > 2048) mathCache.delete(mathCache.keys().next().value!);
-      return result;
-    },
-    async mathStylesheet() {
-      const mj = await mathjax;
-      if (!mj) throw new Error("MathJax was not initialized.");
-      const css = mj.startup.adaptor.cssText(mj.chtmlStylesheet());
-      if (!css.trim()) throw new Error("MathJax produced an empty stylesheet.");
-      return css;
-    },
     async diagram(source: string, id: string) {
       const svg = await cachedDiagram(source);
       const ids = new Set(Array.from(svg.matchAll(/\sid="([^"]+)"/g), (match) => match[1]));

@@ -1,16 +1,24 @@
-import { site } from "../../site.config.ts";
 import type { ListDocument } from "../archive/list.ts";
 import { pathSegment } from "../archive/types.ts";
-import type { Attachment, CodeExcerpt, Conversation, Message, PullRequest } from "../archive/types.ts";
+import type { CodeExcerpt, Conversation, Message, PullRequest } from "../archive/types.ts";
 import { english } from "../client/labels.ts";
 import { parseMarkdown, renderMarkdown, titleText } from "../markdown/markdown.ts";
+import { mathInsertions, mathMarker } from "../markdown/math-fragments.ts";
+import type { MathInsertion, MathRequest } from "../markdown/math-fragments.ts";
 import type { Renderers } from "../markdown/renderers.ts";
 import type { SearchDocument } from "../search/types.ts";
 import { escapeHtml as h } from "../templates/html.ts";
-import { date, label, layout, publicPath, sidebar, sourceName } from "../templates/pages.ts";
+import { date, label, publicPath, sourceName } from "../templates/shared.ts";
 import type { PublishedAttachment } from "./attachments.ts";
 
-type PublishAttachment = (attachment: Attachment) => Promise<PublishedAttachment>;
+export interface RenderedConversation {
+  html: string;
+  meta: ListDocument;
+  search: SearchDocument;
+  requests: MathRequest[];
+  insertions: MathInsertion[];
+  warnings: string[];
+}
 
 export function conversationPath({ source, id }: Pick<Conversation, "source" | "id">) {
   return `/${source}/${pathSegment(id)}.html`;
@@ -40,34 +48,34 @@ function attachmentItems(items: PublishedAttachment[], base: URL) {
 }
 
 export async function renderConversation(
-  conversation: Conversation, base: URL, renderers: Renderers, publish: PublishAttachment, warn: (message: string) => void,
-) {
+  conversation: Conversation, base: URL, renderers: Renderers, resolved: PublishedAttachment[][],
+): Promise<RenderedConversation> {
   const url = publicPath(base, conversationPath(conversation));
   const title = titleText(conversation.title || english.untitled);
   const titleHtml = conversation.title ? title.html : label("untitled");
   const selected = new Set(conversation.selected);
-  const attached = new Map<string, PublishedAttachment[]>();
+  const warnings: string[] = [];
+  const requests: MathRequest[] = [];
+  const warn = (message: string) => { warnings.push(message); };
+  const deferMath = (request: Omit<MathRequest, "warningIndex">) =>
+    mathMarker(requests.push({ ...request, warningIndex: warnings.length }) - 1);
   const byName = new Map<string, PublishedAttachment | null>();
   const byArchivePath = new Map<string, PublishedAttachment>();
-  for (const message of conversation.messages) {
-    const entries: PublishedAttachment[] = [];
-    for (const attachment of message.attachments) {
-      const item = await publish(attachment);
-      entries.push(item);
+  for (const [index, message] of conversation.messages.entries()) {
+    for (const [attachmentIndex, item] of resolved[index].entries()) {
       if (!item.file) continue;
+      const attachment = message.attachments[attachmentIndex];
       if (attachment.path) byArchivePath.set(attachment.path, item);
       const match = byName.get(item.name);
       if (match === undefined) byName.set(item.name, item);
       else if (match && match.file !== item.file) byName.set(item.name, null);
     }
-    attached.set(message.id, entries);
   }
 
   const body: string[] = [], headings: string[] = [], code: string[] = [];
   const fragments: string[] = [];
   const firstQuestions: { id: string; text: string; hidden: boolean }[] = [];
   let opening: string | undefined;
-  let hasMath = false;
   let firstDate: string | undefined;
   let lastDate: string | undefined;
 
@@ -83,10 +91,10 @@ export async function renderConversation(
       <div class="code-block"><button type="button" class="js-only copy-code" data-i18n="copyCode">${english.copyCode}</button>${html}</div></details>`;
   }
 
-  for (const message of conversation.messages) {
+  for (const [index, message] of conversation.messages.entries()) {
     const id = "message-" + message.id;
     const inSearch = selected.has(message.id);
-    const attachments = attached.get(message.id)!;
+    const attachments = resolved[index];
     const localAttachment = (href: string) => {
       if (!/^sandbox:\/(?:\/)?|^(?:sediment|file-service):\/\//i.test(href)) return;
       let name: string;
@@ -99,14 +107,13 @@ export async function renderConversation(
     async function markdown(source: string, scope: string) {
       if (!source) return { html: "", text: "" };
       const parsed = parseMarkdown({ id: scope, filename: url + "#" + id, body: source }, warn);
-      const rendered = await renderMarkdown(parsed, renderers, warn, localAttachment);
-      hasMath ||= rendered.hasMath;
+      const html = await renderMarkdown(parsed, renderers, warn, deferMath, localAttachment);
       if (inSearch) {
         body.push(parsed.search.body);
         headings.push(parsed.search.headings);
         code.push(parsed.search.code);
       }
-      return { html: rendered.html, text: parsed.search.body };
+      return { html, text: parsed.search.body };
     }
 
     const content = await markdown(message.markdown, id);
@@ -169,14 +176,13 @@ export async function renderConversation(
   };
   const search: SearchDocument = { id: meta.id, title: meta.title, description, headings: headings.join("\n"),
     body: body.join("\n"), code: code.join("\n") };
-  const content = `<div class="conversation">
+  const html = `<div class="conversation">
     <header class="conversation-header"><div class="conversation-meta">${sourceName(conversation.source)}
       <span>·</span> ${published ? date(published) : label("dateUnavailable")} ${conversation.archived ? label("archived") : ""}
       ${conversation.starred ? label("starred") : ""}</div><h1>${titleHtml}</h1>${branches}${toc}</header>
     <p id="empty-path"${conversation.selected.length ? " hidden" : ""} data-i18n="noMessages">${english.noMessages}</p>
     ${fragments.join("\n")}</div>`;
-  const html = layout(base, `${title.text} · ${site.title}`, sidebar(base, { current: meta.id, source: conversation.source }), content, hasMath);
-  return { html, meta, search, hasMath };
+  return { html, meta, search, requests, insertions: requests.length ? mathInsertions(html) : [], warnings };
 }
 
 function pullRequest(pr: PullRequest, description: string, diff: string) {

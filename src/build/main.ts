@@ -3,21 +3,23 @@ import { copyFile, mkdir, mkdtemp, open, readdir, readFile, rename, rm, stat, wr
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { search, siteBase } from "../../site.config.ts";
+import { search, site, siteBase } from "../../site.config.ts";
 import { loadAttachments } from "../archive/attachments.ts";
 import { restoreChatGPT } from "../archive/chatgpt.ts";
 import { restoreCodex } from "../archive/codex.ts";
 import type { ListData, ListDocument } from "../archive/list.ts";
 import { openArchive, readRecords } from "../archive/manifest.ts";
 import { createRenderers } from "../markdown/renderers.ts";
+import { fillMath } from "../markdown/math-fragments.ts";
+import { createMathRenderer } from "../markdown/math.ts";
 import { writeSearchManifest } from "../search/build.ts";
 import { findBrowsers } from "../search/browsers.ts";
 import { buildRuns, streamShards } from "../search/merge.ts";
 import { cleanSearchCache, segmentBatches } from "../search/segmentation.ts";
 import { searchKinds } from "../search/types.ts";
 import type { SearchDocument } from "../search/types.ts";
-import { notFoundPage } from "../templates/pages.ts";
-import { publishAttachments } from "./attachments.ts";
+import { layout, notFoundPage, sidebar } from "../templates/pages.ts";
+import { publishAttachments, resolveAttachments } from "./attachments.ts";
 import { conversationPath, renderConversation } from "./conversation.ts";
 import { writeConversationLists } from "./list.ts";
 
@@ -130,6 +132,7 @@ try {
   const save = (filename: string, contents: string) => writeFile(join(staging, filename), contents);
   const mermaid = JSON.parse(await readFile(join(root, "node_modules/mermaid/package.json"), "utf8"));
   const renderers = await createRenderers(join(cache, "render"), mermaid.version);
+  const math = createMathRenderer();
   const display: ListDocument[] = [];
   const paths = new Set<string>();
   const searchInputs: string[] = [];
@@ -163,10 +166,15 @@ try {
           const path = conversationPath(conversation);
           if (paths.has(path)) throw new Error(`Duplicate conversation URL ${path}.`);
           paths.add(path);
-          const result = await renderConversation(conversation, base, renderers, copyAttachment, warn);
-          hasMath ||= result.hasMath;
-          await save(path.slice(1), result.html);
-          htmlBytes += Buffer.byteLength(result.html);
+          const resolved = await resolveAttachments(conversation, copyAttachment);
+          const result = await renderConversation(conversation, base, renderers, resolved);
+          const content = await fillMath(result.html, result.requests, result.insertions, result.warnings, math.convert);
+          content.warnings.forEach(warn);
+          hasMath ||= content.hasMath;
+          const { id, title, source } = result.meta;
+          const html = layout(base, `${title} · ${site.title}`, sidebar(base, { current: id, source }), content.html, content.hasMath);
+          await save(path.slice(1), html);
+          htmlBytes += Buffer.byteLength(html);
           display.push(result.meta);
           const bytes = Buffer.byteLength(JSON.stringify(result.search));
           if (searchBatch.length >= 96 || batchBytes + bytes > 2 * 1024 * 1024) await flushSearchBatch();
@@ -181,7 +189,7 @@ try {
         completedInput += size;
       }
     }
-    if (hasMath) await writeMathAssets(staging, await renderers.mathStylesheet());
+    if (hasMath) await writeMathAssets(staging, await math.mathStylesheet());
   } finally {
     renderers.dispose();
   }

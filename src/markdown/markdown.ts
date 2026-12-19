@@ -9,6 +9,7 @@ import rehypeStringify from "rehype-stringify";
 import { english } from "../client/labels.ts";
 import type { SearchDocument } from "../search/types.ts";
 import { escapeHtml } from "../templates/html.ts";
+import type { MathRequest } from "./math-fragments.ts";
 import type { Renderers } from "./renderers.ts";
 import { blogSyntax, normalizeTree } from "./syntax.ts";
 
@@ -25,11 +26,6 @@ export interface ParsedMarkdown {
   source: MarkdownSource;
   tree: Root;
   search: Pick<SearchDocument, "headings" | "body" | "code">;
-}
-
-export interface RenderedMarkdown {
-  html: string;
-  hasMath: boolean;
 }
 
 export function* walk(node: Nodes): Generator<Nodes> {
@@ -204,21 +200,27 @@ function safeUrl(value: string): boolean {
 const wrap = (className: string, html: string) => `<div class="${className}">${html}</div>`;
 
 export async function renderMarkdown(
-  markdown: ParsedMarkdown, renderers: Renderers, warn = console.warn, attachment?: LocalAttachment,
-): Promise<RenderedMarkdown> {
+  markdown: ParsedMarkdown, renderers: Renderers, warn: (message: string) => void,
+  deferMath: (request: Omit<MathRequest, "warningIndex">) => string, attachment?: LocalAttachment,
+): Promise<string> {
   const { source: { id, filename }, tree } = markdown;
-  const rendered = new Map<Nodes, { html: string; hasMath?: boolean }>();
+  const rendered = new Map<Nodes, string>();
   let diagram = 0;
-  let hasMath = false;
 
   for (const node of walk(tree)) {
     if (node.type !== "blogMath" && node.type !== "code") continue;
     const line = (node.position?.start.line ?? 1);
+    const location = `${filename}:${line}`;
+    if (node.type === "blogMath") {
+      rendered.set(node, deferMath({
+        source: node.value.trim(), display: node.display, location,
+        fallback: `<code>${escapeHtml(node.value)}</code>`,
+      }));
+      continue;
+    }
     try {
       let html: string;
-      if (node.type === "blogMath") {
-        html = await renderers.math(node.value.trim(), node.display);
-      } else if (node.lang?.toLowerCase() === "mermaid") {
+      if (node.lang?.toLowerCase() === "mermaid") {
         const svg = await renderers.diagram(node.value, `${id}-diagram-${++diagram}`);
         html = `<figure class="diagram"><div class="diagram-scroll" tabindex="0">${svg}</div>
 <button type="button" class="js-only diagram-zoom" data-i18n="zoomDiagram">Zoom diagram</button>
@@ -227,19 +229,14 @@ export async function renderMarkdown(
         const code = await renderers.code(node.value, node.lang ?? "");
         html = wrap("code-block", `<button type="button" class="js-only copy-code" data-i18n="copyCode">Copy code</button>${code}`);
       }
-      rendered.set(node, { html, hasMath: node.type === "blogMath" });
+      rendered.set(node, html);
     } catch (error) {
-      warn(`${filename}:${line}: ${error instanceof Error ? error.message : String(error)}`);
-      const escaped = escapeHtml(node.value);
-      rendered.set(node, { html: node.type === "blogMath" ? `<code>${escaped}</code>` : `<pre><code>${escaped}</code></pre>` });
+      warn(`${location}: ${error instanceof Error ? error.message : String(error)}`);
+      rendered.set(node, `<pre><code>${escapeHtml(node.value)}</code></pre>`);
     }
   }
 
-  const generated: Handler = (_state, node) => {
-    const result = rendered.get(node as Nodes);
-    hasMath ||= result?.hasMath ?? false;
-    return { type: "raw", value: result?.html ?? "" };
-  };
+  const generated: Handler = (_state, node) => ({ type: "raw", value: rendered.get(node as Nodes) ?? "" });
   const processor = unified()
     .use(remarkRehype, {
       clobberPrefix: `${id}-`,
@@ -264,5 +261,5 @@ export async function renderMarkdown(
     })
     .use(() => (root: HtmlRoot) => prepareHtml(root, id, attachment))
     .use(rehypeStringify, { allowDangerousHtml: true });
-  return { html: processor.stringify(await processor.run(tree)), hasMath };
+  return processor.stringify(await processor.run(tree));
 }

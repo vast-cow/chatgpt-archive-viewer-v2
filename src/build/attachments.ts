@@ -3,12 +3,24 @@ import { createReadStream } from "node:fs";
 import { copyFile, open } from "node:fs/promises";
 import { join } from "node:path";
 import type { Archive } from "../archive/manifest.ts";
-import type { Attachment } from "../archive/types.ts";
+import type { Attachment, Conversation } from "../archive/types.ts";
 
 export interface PublishedAttachment {
   name: string;
   file?: string;
   image?: boolean;
+}
+
+export async function resolveAttachments(
+  conversation: Conversation, publish: (attachment: Attachment) => Promise<PublishedAttachment>,
+) {
+  const resolved: PublishedAttachment[][] = [];
+  for (const message of conversation.messages) {
+    const entries: PublishedAttachment[] = [];
+    for (const attachment of message.attachments) entries.push(await publish(attachment));
+    resolved.push(entries);
+  }
+  return resolved;
 }
 
 function imageExtension(bytes: Buffer): string | undefined {

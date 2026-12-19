@@ -7,6 +7,9 @@ import { test } from "node:test";
 import { gzipSync } from "node:zlib";
 import { search, siteBase } from "../site.config.ts";
 import { parseMarkdown, renderMarkdown, titleText, walk } from "../src/markdown/markdown.ts";
+import { fillMath, mathInsertions, mathMarker } from "../src/markdown/math-fragments.ts";
+import type { MathRequest } from "../src/markdown/math-fragments.ts";
+import { createMathRenderer } from "../src/markdown/math.ts";
 import { createRenderers } from "../src/markdown/renderers.ts";
 import { combineSegmentations, createUnsplitIndex, splitIndex } from "../src/search/build.ts";
 import { collectPostings, collectShardPostings, intersectPostings, restoreIndex } from "../src/search/engine.ts";
@@ -79,9 +82,13 @@ $$z^2$$
   const renderers = await createRenderers(cache, "test");
   try {
     const diagnostics: string[] = [];
-    const body = await renderMarkdown(article, renderers, (warning) => diagnostics.push(warning));
-    const { html, hasMath } = body;
-    assert.deepEqual(diagnostics, []);
+    const requests: MathRequest[] = [];
+    const content = await renderMarkdown(article, renderers, (warning) => diagnostics.push(warning), (request) =>
+      mathMarker(requests.push({ ...request, warningIndex: diagnostics.length }) - 1));
+    const { html, hasMath, warnings } = await fillMath(
+      content, requests, mathInsertions(content), diagnostics, createMathRenderer().convert,
+    );
+    assert.deepEqual(warnings, []);
     assert.ok(hasMath);
     assert.equal((html.match(/jax="CHTML"/g) ?? []).length, math.length);
     assert.doesNotMatch(html, /jax="SVG"/);
@@ -289,7 +296,8 @@ test("the fixture conversations build with stable sources, static math and equiv
   const searchDocs = [];
   try {
     for (const conversation of conversations) {
-      const rendered = await renderConversation(conversation, base, renderers, async ({ name }) => ({ name }), () => {});
+      const attachments = conversation.messages.map(({ attachments }) => attachments.map(({ name }) => ({ name })));
+      const rendered = await renderConversation(conversation, base, renderers, attachments);
       searchDocs.push(rendered.search);
     }
   } finally {
