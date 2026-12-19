@@ -17,6 +17,12 @@ The build reads `archive/` without modifying it and copies referenced files into
 
 List pages include up to 50 conversations in the HTML, with pagination links that work without JavaScript. Conversation pages load the first batch for their service when the sidebar is visible. On mobile, open **Conversations** to load it. Use **Load more** to fetch the next batch. Tabs with the same range share a JSON file under `list/<list-data-hash>/`, and the local preview caches these files for one year.
 
+## Rendering cache
+
+The build reuses conversation HTML fragments, search text, and MathJax results from `.cache/render/`. It resolves attachments and generates the shared page layout on every build. Use `npm run build -- --refresh-render-cache` to regenerate rendering data. Set `render.cache` in `site.config.ts` to `false` to skip render cache reads, writes, and cleanup. Search caching has its own settings and refresh flag.
+
+For an archive whose generated HTML is about 1.05 GiB, plan for at least 1 GiB of additional cache space, plus temporary space while a build stages the next output. `npm run clean` removes the rendering cache along with the build output and search cache.
+
 ## Search browsers
 
 The build uses installed browsers to segment conversations. On Linux, install Google Chrome (`google-chrome` or `google-chrome-stable`), Chromium (`chromium` or `chromium-browser`), Firefox (`firefox`), and WebKitGTK’s `MiniBrowser` to index vocabulary from all four. WebKitGTK also requires `Xvfb`. Install the distribution package that provides `MiniBrowser`, often a WebKitGTK development package.

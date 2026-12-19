@@ -33,6 +33,7 @@ export async function createBuildFixture(t: TestContext, includeConversations = 
     cp(join(root, "src"), join(directory, "src"), { recursive: true }),
     symlink(join(root, "node_modules"), join(directory, "node_modules")),
     cp(join(root, "package.json"), join(directory, "package.json")),
+    cp(join(root, "package-lock.json"), join(directory, "package-lock.json")),
     mkdir(chatgpt, { recursive: true }), mkdir(codex, { recursive: true }), mkdir(work),
     writeFile(join(directory, "site.config.ts"), config),
   ]);

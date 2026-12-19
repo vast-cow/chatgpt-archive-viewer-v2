@@ -1,17 +1,14 @@
 import { build } from "esbuild";
 import { copyFile, mkdir, mkdtemp, open, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
-import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { search, site, siteBase } from "../../site.config.ts";
+import { render, search, site, siteBase } from "../../site.config.ts";
 import { loadAttachments } from "../archive/attachments.ts";
 import { restoreChatGPT } from "../archive/chatgpt.ts";
 import { restoreCodex } from "../archive/codex.ts";
 import type { ListData, ListDocument } from "../archive/list.ts";
 import { openArchive, readRecords } from "../archive/manifest.ts";
 import { createRenderers } from "../markdown/renderers.ts";
-import { fillMath } from "../markdown/math-fragments.ts";
-import { createMathRenderer } from "../markdown/math.ts";
 import { writeSearchManifest } from "../search/build.ts";
 import { findBrowsers } from "../search/browsers.ts";
 import { buildRuns, streamShards } from "../search/merge.ts";
@@ -21,13 +18,22 @@ import type { SearchDocument } from "../search/types.ts";
 import { layout, notFoundPage, sidebar } from "../templates/pages.ts";
 import { publishAttachments, resolveAttachments } from "./attachments.ts";
 import { conversationPath, renderConversation } from "./conversation.ts";
+import type { RenderedConversation } from "./conversation.ts";
 import { writeConversationLists } from "./list.ts";
+import { mathFontPackage, queueMath } from "./math-cache.ts";
+import { openRenderCache } from "./render-cache.ts";
 
 const root = fileURLToPath(new URL("../../", import.meta.url));
 const output = join(root, "dist");
 const cache = join(root, ".cache");
 const searchCache = join(cache, "search");
+const renderCache = join(cache, "render");
 const base = siteBase();
+const args = process.argv.slice(2);
+const refreshRender = args.includes("--refresh-render-cache");
+if (!Number.isSafeInteger(render.concurrency) || render.concurrency < 1) {
+  throw new Error("render.concurrency in site.config.ts must be a positive integer.");
+}
 
 async function writeAssets(directory: string, listData: ListData) {
   const assets = join(directory, "assets");
@@ -60,9 +66,7 @@ async function writeAssets(directory: string, listData: ListData) {
 
 async function writeMathAssets(directory: string, css: string) {
   const assets = join(directory, "assets");
-  const requireFromMathJax = createRequire(import.meta.resolve("mathjax"));
-  const fontPackage = requireFromMathJax.resolve("@mathjax/mathjax-newcm-font/package.json");
-  const source = join(dirname(fontPackage), "chtml", "woff2");
+  const source = join(dirname(mathFontPackage), "chtml", "woff2");
   const fonts = (await readdir(source)).filter((file) => file.endsWith(".woff2"));
   if (fonts.length !== 105) {
     throw new Error(`Expected 105 MathJax New Computer Modern fonts in ${source}, found ${fonts.length}.`);
@@ -131,8 +135,9 @@ try {
   const copyAttachment = publishAttachments(archive, join(staging, "attachments"));
   const save = (filename: string, contents: string) => writeFile(join(staging, filename), contents);
   const mermaid = JSON.parse(await readFile(join(root, "node_modules/mermaid/package.json"), "utf8"));
-  const renderers = await createRenderers(join(cache, "render"), mermaid.version);
-  const math = createMathRenderer();
+  const cached = render.cache ? await openRenderCache(root, join(renderCache, "conversations"), base, refreshRender) : undefined;
+  const renderers = await createRenderers(render.cache ? renderCache : undefined, mermaid.version, refreshRender);
+  const math = queueMath(root, work, render.cache ? join(renderCache, "math.jsonl") : undefined, refreshRender);
   const display: ListDocument[] = [];
   const paths = new Set<string>();
   const searchInputs: string[] = [];
@@ -149,12 +154,23 @@ try {
   }
   let completedInput = 0;
   let htmlBytes = 0;
+  let hits = 0;
+  let regenerated = 0;
   let warnings = 0;
+  let firstWarnings: { sequence: number; message: string }[] = [];
   let statusAt = 0;
-  let hasMath = false;
-  function warn(message: string) {
-    warnings++;
-    if (warnings <= 10) console.warn(message);
+  async function writeConversationPage(
+    { meta }: Pick<RenderedConversation, "meta">, content: { html: string; hasMath: boolean; warnings: string[] }, sequence: number,
+  ) {
+    warnings += content.warnings.length;
+    if (content.warnings.length && (firstWarnings.length < 10 || sequence < firstWarnings[9].sequence)) {
+      firstWarnings = firstWarnings.concat(content.warnings.slice(0, 10).map((message) => ({ sequence, message })))
+        .sort((a, b) => a.sequence - b.sequence).slice(0, 10);
+    }
+    const { id, title, source, url } = meta;
+    const html = layout(base, `${title} · ${site.title}`, sidebar(base, { current: id, source }), content.html, content.hasMath);
+    await save(url.slice(base.pathname.length), html);
+    htmlBytes += Buffer.byteLength(html);
   }
   try {
     for (const { files, restore } of fileGroups) {
@@ -167,14 +183,22 @@ try {
           if (paths.has(path)) throw new Error(`Duplicate conversation URL ${path}.`);
           paths.add(path);
           const resolved = await resolveAttachments(conversation, copyAttachment);
-          const result = await renderConversation(conversation, base, renderers, resolved);
-          const content = await fillMath(result.html, result.requests, result.insertions, result.warnings, math.convert);
-          content.warnings.forEach(warn);
-          hasMath ||= content.hasMath;
-          const { id, title, source } = result.meta;
-          const html = layout(base, `${title} · ${site.title}`, sidebar(base, { current: id, source }), content.html, content.hasMath);
-          await save(path.slice(1), html);
-          htmlBytes += Buffer.byteLength(html);
+          const entry = cached?.entry(conversation, resolved);
+          let result = await entry?.read();
+          if (result) {
+            hits++;
+          } else {
+            result = await renderConversation(conversation, base, renderers, resolved);
+            await entry?.write(result);
+            regenerated++;
+          }
+          const sequence = display.length;
+          if (result.requests.length) {
+            const { html, meta, requests, insertions, warnings } = result;
+            await math.add({ html, meta, requests, insertions, warnings }, sequence);
+          } else {
+            await writeConversationPage(result, { ...result, hasMath: false }, sequence);
+          }
           display.push(result.meta);
           const bytes = Buffer.byteLength(JSON.stringify(result.search));
           if (searchBatch.length >= 96 || batchBytes + bytes > 2 * 1024 * 1024) await flushSearchBatch();
@@ -189,13 +213,16 @@ try {
         completedInput += size;
       }
     }
-    if (hasMath) await writeMathAssets(staging, await math.mathStylesheet());
   } finally {
     renderers.dispose();
   }
+  const mathResult = await math.finish(writeConversationPage);
+  if (mathResult.css) await writeMathAssets(staging, mathResult.css);
+  for (const { message } of firstWarnings) console.warn(message);
   if (warnings) console.log(`Rendered with ${warnings} Markdown or renderer warning(s). Unsupported content falls back to text.`);
   await flushSearchBatch();
   console.log(`Rendered ${display.length.toLocaleString("en")} conversations (100.0% of input) · ${seconds()} s · ${mib(htmlBytes)} HTML`);
+  console.log(`Conversation render cache: ${hits} hits, ${regenerated} regenerated.${mathResult.reused ? " Reused MathJax cache." : ""}`);
 
   const chatgpt = display.filter((doc) => doc.source === "chatgpt")
     .sort((a, b) => b.published.localeCompare(a.published));
@@ -212,7 +239,7 @@ try {
     for (const path of searchInputs) yield JSON.parse(await readFile(path, "utf8")) as SearchDocument[];
   }, search, {
     browsers, cacheDirectory: searchCache, workDirectory: work,
-    refresh: process.argv.slice(2).includes("--refresh-search-cache"),
+    refresh: args.includes("--refresh-search-cache"),
   }, async (browser, batch, documents) => {
     const path = join(searchDirectory, `segments-${batch}-${browser}.json`);
     await writeFile(path, JSON.stringify(documents));
@@ -227,6 +254,8 @@ try {
   await publish(staging, work);
   published = true;
   if (search.cache) await cleanSearchCache(searchCache, ids);
+  await cached?.clean();
+  await math.clean();
   const peak = mib(process.resourceUsage().maxRSS * 1024);
   console.log(`Built ${chatgpt.length} ChatGPT and ${codex.length} Codex conversations, plus ${pages} list pages, in ${seconds()} s.`);
   console.log(`Output: ${mib(bytes)} · peak Node RSS: ${peak} · search shards: ${searchKinds.map((kind) => `${manifest[kind].length} ${kind}`).join(", ")}.`);

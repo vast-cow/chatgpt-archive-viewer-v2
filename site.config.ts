@@ -1,3 +1,5 @@
+import { availableParallelism } from "node:os";
+
 export const site = {
   title: "ChatGPT Archive Viewer",
   previewUrl: "http://127.0.0.1:4173/",
@@ -19,6 +21,11 @@ export const search: {
   concurrency: 4,
   timeout: 30_000,
   cache: true,
+};
+
+export const render = {
+  cache: true,
+  concurrency: Math.min(4, availableParallelism()),
 };
 
 export function siteBase(config = site): URL {

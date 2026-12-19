@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { appendFile, mkdtemp, readFile, readdir, rm } from "node:fs/promises";
+import { appendFile, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -115,7 +115,7 @@ $$z^2$$
 });
 
 test("math assets cover every conversation across builds and disappear when all conversions fail", { timeout: 90_000 }, async (t) => {
-  const { build, directory, chatgpt, output, writeChat } = await createBuildFixture(t);
+  const { build, cache, directory, chatgpt, output, writeChat } = await createBuildFixture(t);
   await Promise.all([
     appendFile(join(directory, "site.config.ts"), '\nsite.basePath = "/archive/nested/";\n'),
     writeChat("first", String.raw`\(\frac{x}{y}\) and \(\frac{x}{y}\)
@@ -130,9 +130,12 @@ test("math assets cover every conversation across builds and disappear when all 
   const published = (file: string) => readFile(join(output, file), "utf8");
   const assets = join(output, "assets");
   let previousCss: string | undefined;
-  for (let attempt = 0; attempt < 2; attempt++) {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    if (attempt === 2) await writeFile(join(cache, "render/math.jsonl"), "corrupt\n");
     const result = build();
     assert.equal(result.status, 0, result.stdout + result.stderr);
+    assert.match(result.stdout, attempt === 0 ? /0 hits, 4 regenerated/ : /4 hits, 0 regenerated/);
+    assert.equal(result.stdout.includes("Reused MathJax cache."), attempt === 1);
     assert.match(result.stderr, /^\/archive\/nested\/chatgpt\/invalid\.html#message-user:1: Missing close brace\s*$/);
     const css = await published("assets/mathjax.css");
     assert.match(css, /mjx-mfrac\s*\{/);
@@ -163,6 +166,14 @@ test("math assets cover every conversation across builds and disappear when all 
       assert.doesNotMatch(await published(file), /mathjax\.css/);
     }
   }
+  await writeChat("second", String.raw`$$\sum_{i=1}^n i$$`);
+  const changed = build();
+  assert.equal(changed.status, 0, changed.stdout + changed.stderr);
+  assert.match(changed.stdout, /3 hits, 1 regenerated/);
+  assert.doesNotMatch(changed.stdout, /Reused MathJax cache/);
+  const changedCss = await published("assets/mathjax.css");
+  assert.match(changedCss, /mjx-mfrac\s*\{/);
+  assert.doesNotMatch(changedCss, /mjx-msqrt\s*\{/);
   await Promise.all([rm(join(chatgpt, "first.json")), rm(join(chatgpt, "second.json"))]);
   const result = build();
   assert.equal(result.status, 0, result.stdout + result.stderr);

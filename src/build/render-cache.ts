@@ -1,0 +1,85 @@
+import { createHash, randomUUID } from "node:crypto";
+import { mkdir, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import type { Conversation } from "../archive/types.ts";
+import type { PublishedAttachment } from "./attachments.ts";
+import type { RenderedConversation } from "./conversation.ts";
+
+const format = 1;
+const implementation = [
+  "src/archive/types.ts", "src/build/conversation.ts", "src/markdown/markdown.ts",
+  "src/markdown/math-fragments.ts", "src/markdown/renderers.ts", "src/markdown/syntax.ts",
+  "src/client/labels.ts", "src/templates/html.ts", "src/templates/shared.ts",
+  "package-lock.json",
+];
+const libraries = ["mermaid", "rehype-stringify", "remark-gfm", "remark-parse", "remark-rehype", "shiki", "unified"];
+const filenamePattern = /^[a-f0-9]{64}\.json$/;
+
+function digest(value: string | Buffer) {
+  return createHash("sha256").update(value).digest("hex");
+}
+
+export async function readOptional(path: string) {
+  try {
+    return await readFile(path, "utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
+}
+
+export async function atomicWrite(path: string, contents: string) {
+  const temporary = `${path}.${randomUUID()}.tmp`;
+  try {
+    await writeFile(temporary, contents, { mode: 0o600 });
+    await rename(temporary, path);
+  } finally {
+    await rm(temporary, { force: true });
+  }
+}
+
+export async function openRenderCache(root: string, directory: string, base: URL, refresh: boolean) {
+  const sources = await Promise.all(implementation.map(async (file) => digest(await readFile(join(root, file)))));
+  const versions = await Promise.all(libraries.map(async (name) =>
+    JSON.parse(await readFile(join(root, "node_modules", name, "package.json"), "utf8")).version));
+  const signature = digest(JSON.stringify([format, base.pathname, sources, versions]));
+  await mkdir(directory, { recursive: true });
+  const active = new Set<string>();
+
+  return {
+    entry(conversation: Conversation, resolved: PublishedAttachment[][]) {
+      const id = `${conversation.source}/${conversation.id}`;
+      const name = digest(id) + ".json";
+      active.add(name);
+      const path = join(directory, name);
+      const key = digest(JSON.stringify([signature, conversation, resolved]));
+      return {
+        async read(): Promise<RenderedConversation | undefined> {
+          if (refresh) return;
+          const contents = await readOptional(path);
+          // The header also rejects truncated files and edits to otherwise valid JSON.
+          const prefix = `{"key":"${key}","hash":"`;
+          if (!contents?.startsWith(prefix) || !contents.endsWith("}")) return;
+          const suffix = '","result":';
+          const hashEnd = prefix.length + 64;
+          if (!contents.startsWith(suffix, hashEnd)) return;
+          const data = contents.slice(hashEnd + suffix.length, -1);
+          if (digest(data) !== contents.slice(prefix.length, hashEnd)) return;
+          try {
+            return JSON.parse(data) as RenderedConversation;
+          } catch (error) {
+            if (!(error instanceof SyntaxError)) throw error;
+          }
+        },
+        async write(result: RenderedConversation) {
+          const data = JSON.stringify(result);
+          await atomicWrite(path, `{"key":"${key}","hash":"${digest(data)}","result":${data}}`);
+        },
+      };
+    },
+    async clean() {
+      for (const name of await readdir(directory)) {
+        if (filenamePattern.test(name) && !active.has(name)) await rm(join(directory, name), { force: true });
+      }
+    },
+  };
+}

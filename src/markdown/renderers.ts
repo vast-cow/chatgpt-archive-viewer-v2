@@ -21,8 +21,8 @@ const diagramThemeVariables = {
 };
 const aliases: Record<string, string> = { cmd: "bat", conf: "ini", "c++": "cpp", ssh: "ssh-config" };
 
-export async function createRenderers(cache: string, mermaidVersion: string) {
-  await mkdir(cache, { recursive: true });
+export async function createRenderers(cache: string | undefined, mermaidVersion: string, refresh = false) {
+  if (cache) await mkdir(cache, { recursive: true });
   mermaid.initialize(diagramSettings);
   const themes = { light: "github-light", dark: "github-dark" } as const;
   const highlighter = await createHighlighter({ themes: Object.values(themes), langs: [] });
@@ -32,11 +32,13 @@ export async function createRenderers(cache: string, mermaidVersion: string) {
     const hash = createHash("sha256").update(JSON.stringify({
       kind: "mermaid", source, settings: diagramSettings, themeVariables: diagramThemeVariables, version: mermaidVersion,
     })).digest("hex");
-    const file = join(cache, hash + ".html");
-    try {
-      return await readFile(file, "utf8");
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    const file = cache && join(cache, hash + ".html");
+    if (file && !refresh) {
+      try {
+        return await readFile(file, "utf8");
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      }
     }
     const { config } = await mermaid.parse(source);
     // Mermaid merges arrays from site and article config. Only supply the site's palette
@@ -54,6 +56,7 @@ export async function createRenderers(cache: string, mermaidVersion: string) {
       ({ svg } = await mermaid.render(diagramId, source, { config: { themeVariables: diagramThemeVariables } }));
       svg = svg.replace(/^<svg /, '<svg data-mermaid-palette="site" ');
     }
+    if (!file) return svg;
     const temp = `${file}.${randomUUID()}.tmp`;
     try {
       await writeFile(temp, svg);
