@@ -267,8 +267,8 @@ async function readCache(path: string, key: string, source: SearchDocument) {
   }
 }
 
-async function writeCache(path: string, key: string, document: SegmentedDocument) {
-  const temporary = `${path}.${randomUUID()}.tmp`;
+async function writeCache(path: string, key: string, document: SegmentedDocument, work: string) {
+  const temporary = join(work, `segment-${randomUUID()}.tmp`);
   try {
     const checksum = digest(JSON.stringify(document));
     await writeFile(temporary, JSON.stringify({ key, checksum, document }), { flag: "wx" });
@@ -287,17 +287,19 @@ async function isCacheDirectory(path: string) {
   }
 }
 
-export async function cleanSearchCache(directory: string, conversationIds: readonly string[]) {
+export async function cleanSearchCache(directory: string, conversationIds: readonly string[], signal?: AbortSignal) {
   const valid = new Set(conversationIds.map(cacheFilename));
   let deleted = 0;
   const warn = (error: unknown) => console.warn("Could not clean up the search cache.", error);
   try {
     if (await isCacheDirectory(directory)) {
       for (const name of [...searchBrowserNames, "icu4x"]) {
+        signal?.throwIfAborted();
         const path = join(directory, name);
         try {
           if (!await isCacheDirectory(path)) continue;
           for (const entry of await readdir(path, { withFileTypes: true })) {
+            signal?.throwIfAborted();
             if (!entry.isFile() || !cacheFilePattern.test(entry.name) || valid.has(entry.name)) continue;
             try {
               await unlink(join(path, entry.name));
@@ -307,11 +309,13 @@ export async function cleanSearchCache(directory: string, conversationIds: reado
             }
           }
         } catch (error) {
+          signal?.throwIfAborted();
           warn(error);
         }
       }
     }
   } catch (error) {
+    signal?.throwIfAborted();
     warn(error);
   }
   console.log(`Search cache cleanup: deleted ${deleted} obsolete file(s).`);
@@ -322,18 +326,23 @@ interface SegmentationOptions {
   workDirectory: string;
   refresh?: boolean;
   browsers?: Browser[];
+  signal?: AbortSignal;
 }
 
 export async function segmentBatches(
   inputs: () => AsyncIterable<SearchDocument[]>, config: SearchConfig, options: SegmentationOptions,
   save: (browser: number, batch: number, documents: SegmentedDocument[]) => Promise<void>,
 ) {
+  const failure = new AbortController();
+  const signal = options.signal ? AbortSignal.any([options.signal, failure.signal]) : failure.signal;
   try {
+    signal.throwIfAborted();
     if (!Number.isInteger(config.concurrency) || config.concurrency < 1) throw new Error("Search concurrency must be a positive integer.");
     if (!Number.isInteger(config.timeout) || config.timeout < 1 || config.timeout > 2_147_483_647) {
       throw new Error("Search timeout must be a positive number of milliseconds up to 2147483647.");
     }
-    const browsers = options.browsers ?? await findBrowsers(config);
+    const browsers = options.browsers ?? await findBrowsers(config, signal);
+    signal.throwIfAborted();
     const bundle = async (entry: string) => (await build({
       entryPoints: [fileURLToPath(new URL(entry, import.meta.url))], bundle: true, write: false,
       platform: "browser", format: "esm", target: ["chrome120", "firefox121", "safari17"], minify: true,
@@ -345,7 +354,7 @@ export async function segmentBatches(
     let tokenizer = segmenter;
     if (segmenter === injectableSegmenter) tokenizer = standaloneSegmenter;
     if (segmenter === compatibleSegmenter) tokenizer = legacySegmenter;
-    const abort = new AbortController();
+    signal.throwIfAborted();
     let server: ReturnType<typeof serveSegmentation> | undefined;
     let next = 0;
     const work = await mkdtemp(join(options.workDirectory, "browsers-"));
@@ -353,6 +362,7 @@ export async function segmentBatches(
       index: number, name: string, version: string, fingerprint: unknown[],
       run: (batches: AsyncGenerator<Batch>, first: Batch) => Promise<void>,
     ) {
+      signal.throwIfAborted();
       const directory = join(options.cacheDirectory, name);
       if (config.cache) await mkdir(directory, { recursive: true });
       let cachedCount = 0;
@@ -362,11 +372,11 @@ export async function segmentBatches(
         let group = 0;
         let number = 1;
         for await (const input of inputs()) {
-          abort.signal.throwIfAborted();
+          signal.throwIfAborted();
           const segmented: SegmentedDocument[] = new Array(input.length);
           const missing: { offset: number; source: SearchDocument; path: string; key: string }[] = [];
           for (const [offset, source] of input.entries()) {
-            abort.signal.throwIfAborted();
+            signal.throwIfAborted();
             const path = join(directory, cacheFilename(source.id));
             const key = config.cache ? digest(JSON.stringify([...fingerprint, digest(JSON.stringify(source))])) : "";
             const cached = config.cache && !options.refresh ? await readCache(path, key, source) : undefined;
@@ -380,16 +390,18 @@ export async function segmentBatches(
           }
           let processed = 0;
           for (const batch of createBatches(missing.map(({ source }) => source), number)) {
+            signal.throwIfAborted();
             number++;
             yield { ...batch, async save(documents: SegmentedDocument[]) {
               for (const document of documents) {
-                abort.signal.throwIfAborted();
+                signal.throwIfAborted();
                 const { offset, path, key } = missing[processed++];
-                if (config.cache) await writeCache(path, key, document);
+                if (config.cache) await writeCache(path, key, document, work);
                 segmented[offset] = document;
               }
             } };
           }
+          signal.throwIfAborted();
           await save(index, group++, segmented);
         }
       }
@@ -406,10 +418,10 @@ export async function segmentBatches(
     }
 
     async function processBrowsers() {
-      while (!abort.signal.aborted && next < browsers.length) {
+      while (!signal.aborted && next < browsers.length) {
         const index = next++;
         const browser = browsers[index];
-        await withBrowser(browser, join(work, browser.name), config.timeout, abort.signal, async ({ version, visit }) => {
+        await withBrowser(browser, join(work, browser.name), config.timeout, signal, async ({ version, visit }) => {
           const fingerprint = [cacheVersion, tokenizer, browser.name, browser.executable, version];
           await processSource(index, browser.name, version, fingerprint, async (batches, first) => {
             const endpoint = await (server ??= serveSegmentation(script));
@@ -419,13 +431,10 @@ export async function segmentBatches(
         });
       }
     }
-    const interrupt = () => abort.abort(new Error("Search indexing was interrupted."));
-    process.on("SIGINT", interrupt);
-    process.on("SIGTERM", interrupt);
     try {
       await Promise.all(Array.from({ length: Math.min(config.concurrency, browsers.length) }, () =>
-        processBrowsers().catch((error: unknown) => abort.abort(error))));
-      abort.signal.throwIfAborted();
+        processBrowsers().catch((error: unknown) => failure.abort(error))));
+      signal.throwIfAborted();
       const icuPackage = new URL("../package.json", import.meta.resolve("icu"));
       const { version } = JSON.parse(await readFile(icuPackage, "utf8"));
       const implementation = config.cache ? digest(await readFile(new URL("./icu-tokenizer.ts", import.meta.url), "utf8")) : undefined;
@@ -435,15 +444,13 @@ export async function segmentBatches(
         const { createIcuTokenizer } = await import("./icu-tokenizer.ts");
         const segment = createDocumentSegmenter(createIcuTokenizer());
         async function segmentBatch(batch: Batch) {
-          abort.signal.throwIfAborted();
+          signal.throwIfAborted();
           await batch.save?.(segment(batch.input).map((result, index) => validateDocument(result, batch.input[index])));
         }
         await segmentBatch(first);
         for await (const batch of batches) await segmentBatch(batch);
       });
     } finally {
-      process.off("SIGINT", interrupt);
-      process.off("SIGTERM", interrupt);
       try {
         if (server) await server.then(({ close }) => close(), () => {});
       } finally {
@@ -451,6 +458,7 @@ export async function segmentBatches(
       }
     }
   } catch (error) {
+    if (options.signal?.aborted && error === options.signal.reason) throw error;
     throw new Error(`Search indexing failed. ${error instanceof Error ? error.message : String(error)}\n` +
       "In site.config.ts, set search.browsers entries to true for auto-detection, false to disable them, " +
       "or an executable path. WebKitGTK also requires Xvfb. Increase search.timeout for slow browser startup or segmentation.",

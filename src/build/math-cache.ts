@@ -30,12 +30,13 @@ async function* lines(path: string) {
 }
 
 // Validate the complete cache before replay so a corrupt tail cannot affect staged pages.
-async function readStylesheet(path: string, key: string, count: number): Promise<string | null | undefined> {
+async function readStylesheet(path: string, key: string, count: number, signal: AbortSignal): Promise<string | null | undefined> {
   try {
     const hash = createHash("sha256");
     let index = -1;
     let css: string | null | undefined;
     for await (const line of lines(path)) {
+      signal.throwIfAborted();
       if (index === -1) {
         if (line !== key) return;
       } else if (index < count) {
@@ -57,7 +58,7 @@ async function readStylesheet(path: string, key: string, count: number): Promise
   }
 }
 
-export function queueMath(root: string, work: string, cachePath: string | undefined, refresh: boolean) {
+export function queueMath(root: string, work: string, cachePath: string | undefined, refresh: boolean, signal: AbortSignal) {
   const pending: number[] = [];
   const orderedMath = createHash("sha256");
   let count = 0;
@@ -65,6 +66,7 @@ export function queueMath(root: string, work: string, cachePath: string | undefi
 
   return {
     async add(page: MathPage, sequence: number) {
+      signal.throwIfAborted();
       if (cachePath) {
         for (const { source, display } of page.requests) {
           orderedMath.update(JSON.stringify([source, display])).update("\n");
@@ -75,6 +77,7 @@ export function queueMath(root: string, work: string, cachePath: string | undefi
       pending.push(sequence);
     },
     async finish(writePage: WritePage) {
+      signal.throwIfAborted();
       if (!pending.length) return { css: null, reused: false };
       let key = "";
       if (cachePath) {
@@ -87,25 +90,29 @@ export function queueMath(root: string, work: string, cachePath: string | undefi
           format, mathSettings, JSON.parse(mathjax).version, JSON.parse(fonts).version, implementation, process.version,
         ])).digest("hex");
       }
-      const cachedCss = cachePath && !refresh ? await readStylesheet(cachePath, key, count) : undefined;
+      signal.throwIfAborted();
+      const cachedCss = cachePath && !refresh ? await readStylesheet(cachePath, key, count, signal) : undefined;
       const cached = cachePath && cachedCss !== undefined ? lines(cachePath) : undefined;
-      const temporary = cachePath && !cached ? `${cachePath}.${randomUUID()}.tmp` : undefined;
+      const temporary = cachePath && !cached ? join(work, `math-${randomUUID()}.tmp`) : undefined;
       const math = createMathRenderer();
       const hash = createHash("sha256");
       let hasMath = false;
       let converted = false;
       try {
         if (cached) await cached.next();
-        if (temporary) await mkdir(dirname(temporary), { recursive: true });
+        if (temporary && cachePath) await mkdir(dirname(cachePath), { recursive: true });
+        signal.throwIfAborted();
         const output = temporary ? await open(temporary, "wx", 0o600) : undefined;
         let css: string | null;
         try {
           await output?.writeFile(key + "\n");
           for (const sequence of pending) {
+            signal.throwIfAborted();
             const path = pagePath(sequence);
             const page = JSON.parse(await readFile(path, "utf8")) as MathPage;
             const outcomes: string[] = [];
             const content = await fillMath(page.html, page.requests, page.insertions, page.warnings, async (request) => {
+              signal.throwIfAborted();
               if (cached) {
                 const entry = await cached.next();
                 if (entry.done) throw new Error("Unexpected end of MathJax cache.");
@@ -132,6 +139,7 @@ export function queueMath(root: string, work: string, cachePath: string | undefi
         } finally {
           await output?.close();
         }
+        signal.throwIfAborted();
         if (temporary && cachePath) await rename(temporary, cachePath);
         return { css: hasMath ? css : null, reused: Boolean(cached) };
       } finally {

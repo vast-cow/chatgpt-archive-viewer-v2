@@ -1,5 +1,5 @@
 import { build } from "esbuild";
-import { copyFile, mkdir, mkdtemp, open, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import { copyFile, lstat, mkdir, mkdtemp, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { availableParallelism } from "node:os";
 import { fileURLToPath } from "node:url";
@@ -21,30 +21,26 @@ import { conversationPath } from "./conversation.ts";
 import type { RenderedConversation } from "./conversation.ts";
 import { writeConversationLists } from "./list.ts";
 import { mathFontPackage, queueMath } from "./math-cache.ts";
+import { cache, output, root, runBuildOperation } from "./operation.ts";
 import { openRenderCache } from "./render-cache.ts";
 import { renderInOrder } from "./render-queue.ts";
 import type { RenderJob } from "./render-queue.ts";
 
-const root = fileURLToPath(new URL("../../", import.meta.url));
-const output = join(root, "dist");
-const cache = join(root, ".cache");
 const searchCache = join(cache, "search");
 const renderCache = join(cache, "render");
 const base = siteBase();
 const args = process.argv.slice(2);
 const refreshRender = args.includes("--refresh-render-cache");
-if (!Number.isSafeInteger(render.concurrency) || render.concurrency < 1) {
-  throw new Error("render.concurrency in site.config.ts must be a positive integer.");
-}
-const renderLimit = Math.min(4, render.concurrency, availableParallelism());
 
-async function writeAssets(directory: string, listData: ListData) {
+async function writeAssets(directory: string, listData: ListData, signal: AbortSignal) {
   const assets = join(directory, "assets");
   const icu = join(assets, "icu");
   const icuSource = fileURLToPath(new URL("../", import.meta.resolve("icu")));
   await mkdir(icu, { recursive: true });
   const target = ["chrome120", "firefox121", "safari17"];
-  await Promise.all([
+  signal.throwIfAborted();
+  // Join all writers even when one write fails, before staging can be removed.
+  const writes = await Promise.allSettled([
     copyFile(join(root, "src/styles/site.css"), join(assets, "site.css")),
     build({
       absWorkingDir: root, entryPoints: { site: "src/client/site.ts", "search-worker": "src/client/search-worker.ts" },
@@ -65,9 +61,10 @@ async function writeAssets(directory: string, listData: ListData) {
     copyFile(join(icuSource, "icu_capi.wasm"), join(icu, "icu_capi.wasm")),
     copyFile(join(icuSource, "LICENSE"), join(icu, "LICENSE.txt")),
   ]);
+  for (const write of writes) if (write.status === "rejected") throw write.reason;
 }
 
-async function writeMathAssets(directory: string, css: string) {
+async function writeMathAssets(directory: string, css: string, signal: AbortSignal) {
   const assets = join(directory, "assets");
   const source = join(dirname(mathFontPackage), "chtml", "woff2");
   const fonts = (await readdir(source)).filter((file) => file.endsWith(".woff2"));
@@ -76,7 +73,11 @@ async function writeMathAssets(directory: string, css: string) {
   }
   const destination = join(assets, "fonts");
   await mkdir(destination);
-  for (const file of fonts) await copyFile(join(source, file), join(destination, file));
+  for (const file of fonts) {
+    signal.throwIfAborted();
+    await copyFile(join(source, file), join(destination, file));
+  }
+  signal.throwIfAborted();
   await writeFile(join(assets, "mathjax.css"), css);
 }
 
@@ -97,203 +98,217 @@ async function publish(staging: string, work: string) {
   }
 }
 
-async function outputBytes(directory: string): Promise<number> {
+async function outputBytes(directory: string, signal: AbortSignal): Promise<number> {
   let bytes = 0;
   for (const entry of await readdir(directory, { withFileTypes: true })) {
+    signal.throwIfAborted();
     const path = join(directory, entry.name);
-    bytes += entry.isDirectory() ? await outputBytes(path) : (await stat(path)).size;
+    bytes += entry.isDirectory() ? await outputBytes(path, signal) : (await stat(path)).size;
   }
   return bytes;
 }
 
-const start = performance.now();
-const seconds = () => ((performance.now() - start) / 1000).toFixed(1);
 const mib = (bytes: number) => (bytes / (1024 * 1024)).toFixed(1) + " MiB";
-const browsers = await findBrowsers(search);
-const archive = await openArchive(join(root, "archive"));
-const fileGroups = [
-  { files: archive.files("conversations.json"), restore: restoreChatGPT },
-  { files: archive.files("codex.json"), restore: restoreCodex },
-];
-const sizes = new Map<string, number>();
-for (const { files } of fileGroups) {
-  for (const file of files) sizes.set(file, (await stat(await archive.locate(file))).size);
-}
-const totalInput = [...sizes.values()].reduce((sum, size) => sum + size, 0);
-await mkdir(cache, { recursive: true, mode: 0o700 });
-const lockPath = join(cache, "build.lock");
-const lock = await open(lockPath, "wx").catch((error: NodeJS.ErrnoException) => {
-  if (error.code === "EEXIST") throw new Error("A build is already running or left a lock in .cache/build.lock.");
-  throw error;
-});
 
-let work: string | undefined;
-let published = false;
-try {
-  work = await mkdtemp(join(cache, "build-"));
-  const staging = join(work, "site");
-  await mkdir(staging);
-  for (const directory of ["chatgpt", "codex", "attachments", "assets"]) await mkdir(join(staging, directory));
-  const renderStarted = performance.now();
-  console.log(`Rendering conversations with a parallelism limit of ${renderLimit}.`);
-  const attachmentsStarted = performance.now();
-  const attachments = await loadAttachments(archive);
-  let attachmentTime = performance.now() - attachmentsStarted;
-  const copyAttachment = publishAttachments(archive, join(staging, "attachments"));
-  const save = (filename: string, contents: string) => writeFile(join(staging, filename), contents);
-  const mermaid = JSON.parse(await readFile(join(root, "node_modules/mermaid/package.json"), "utf8"));
-  const cached = render.cache ? await openRenderCache(root, join(renderCache, "conversations"), base, refreshRender) : undefined;
-  const math = queueMath(root, work, render.cache ? join(renderCache, "math.jsonl") : undefined, refreshRender);
-  const display: ListDocument[] = [];
-  const paths = new Set<string>();
-  const searchInputs: string[] = [];
-  const searchDirectory = work;
-  let searchBatch: SearchDocument[] = [];
-  let batchBytes = 0;
-  async function flushSearchBatch() {
-    if (!searchBatch.length) return;
-    const path = join(searchDirectory, `input-${searchInputs.length}.json`);
-    await writeFile(path, JSON.stringify(searchBatch));
-    searchInputs.push(path);
-    searchBatch = [];
-    batchBytes = 0;
+await runBuildOperation("Build", async (signal) => {
+  const start = performance.now();
+  const seconds = () => ((performance.now() - start) / 1000).toFixed(1);
+  if (!Number.isSafeInteger(render.concurrency) || render.concurrency < 1) {
+    throw new Error("render.concurrency in site.config.ts must be a positive integer.");
   }
-  let htmlBytes = 0;
-  let hits = 0;
-  let regenerated = 0;
-  let warnings = 0;
-  let firstWarnings: { sequence: number; message: string }[] = [];
-  let statusAt = 0;
-  async function writeConversationPage(
-    { meta }: Pick<RenderedConversation, "meta">, content: { html: string; hasMath: boolean; warnings: string[] }, sequence: number,
-  ) {
-    warnings += content.warnings.length;
-    if (content.warnings.length && (firstWarnings.length < 10 || sequence < firstWarnings[9].sequence)) {
-      firstWarnings = firstWarnings.concat(content.warnings.slice(0, 10).map((message) => ({ sequence, message })))
-        .sort((a, b) => a.sequence - b.sequence).slice(0, 10);
+  const renderLimit = Math.min(4, render.concurrency, availableParallelism());
+  const browsers = await findBrowsers(search, signal);
+  signal.throwIfAborted();
+  const archive = await openArchive(join(root, "archive"));
+  const fileGroups = [
+    { files: archive.files("conversations.json"), restore: restoreChatGPT },
+    { files: archive.files("codex.json"), restore: restoreCodex },
+  ];
+  const sizes = new Map<string, number>();
+  for (const { files } of fileGroups) {
+    for (const file of files) {
+      signal.throwIfAborted();
+      sizes.set(file, (await stat(await archive.locate(file))).size);
     }
-    const { id, title, source, url } = meta;
-    const html = layout(base, `${title} · ${site.title}`, sidebar(base, { current: id, source }), content.html, content.hasMath);
-    await save(url.slice(base.pathname.length), html);
-    htmlBytes += Buffer.byteLength(html);
   }
-  type RenderContext = { percent: number; entry?: ReturnType<NonNullable<typeof cached>["entry"]> };
-  async function* prepareConversations(): AsyncGenerator<RenderJob<RenderContext>> {
-    let completedInput = 0;
-    for (const { files, restore } of fileGroups) {
-      for (const file of files) {
-        const records = await readRecords(archive, file);
-        const size = sizes.get(file)!;
-        for (let index = 0; index < records.length; index++) {
-          const conversation = restore(records[index], attachments);
-          records[index] = undefined;
-          const path = conversationPath(conversation);
-          if (paths.has(path)) throw new Error(`Duplicate conversation URL ${path}.`);
-          paths.add(path);
-          const started = performance.now();
-          const resolved = await resolveAttachments(conversation, copyAttachment);
-          attachmentTime += performance.now() - started;
-          const input = { conversation, resolved };
-          const json = cached ? JSON.stringify(input) : undefined;
-          const entry = json === undefined ? undefined : cached?.entry(conversation, json);
-          const hit = await entry?.read();
-          const percent = (completedInput + size * ((index + 1) / records.length)) / totalInput * 100;
-          const context = { percent, entry };
-          yield hit ? { context, hit } : { context, input, json };
+  const totalInput = [...sizes.values()].reduce((sum, size) => sum + size, 0);
+  signal.throwIfAborted();
+  const work = await mkdtemp(join(cache, "build-"));
+  let published = false;
+  try {
+    const staging = join(work, "site");
+    await mkdir(staging);
+    for (const directory of ["chatgpt", "codex", "attachments", "assets"]) {
+      signal.throwIfAborted();
+      await mkdir(join(staging, directory));
+    }
+    const renderStarted = performance.now();
+    console.log(`Rendering conversations with a parallelism limit of ${renderLimit}.`);
+    const attachmentsStarted = performance.now();
+    const attachments = await loadAttachments(archive, signal);
+    let attachmentTime = performance.now() - attachmentsStarted;
+    const copyAttachment = publishAttachments(archive, join(staging, "attachments"), signal);
+    const save = (filename: string, contents: string) => {
+      signal.throwIfAborted();
+      return writeFile(join(staging, filename), contents);
+    };
+    const mermaid = JSON.parse(await readFile(join(root, "node_modules/mermaid/package.json"), "utf8"));
+    const cached = render.cache ? await openRenderCache(root, join(renderCache, "conversations"), base, refreshRender, work) : undefined;
+    const math = queueMath(root, work, render.cache ? join(renderCache, "math.jsonl") : undefined, refreshRender, signal);
+    const display: ListDocument[] = [];
+    const paths = new Set<string>();
+    const searchInputs: string[] = [];
+    const searchDirectory = work;
+    let searchBatch: SearchDocument[] = [];
+    let batchBytes = 0;
+    async function flushSearchBatch() {
+      signal.throwIfAborted();
+      if (!searchBatch.length) return;
+      const path = join(searchDirectory, `input-${searchInputs.length}.json`);
+      await writeFile(path, JSON.stringify(searchBatch));
+      searchInputs.push(path);
+      searchBatch = [];
+      batchBytes = 0;
+    }
+    let htmlBytes = 0;
+    let hits = 0;
+    let regenerated = 0;
+    let warnings = 0;
+    let firstWarnings: { sequence: number; message: string }[] = [];
+    let statusAt = 0;
+    async function writeConversationPage(
+      { meta }: Pick<RenderedConversation, "meta">, content: { html: string; hasMath: boolean; warnings: string[] }, sequence: number,
+    ) {
+      warnings += content.warnings.length;
+      if (content.warnings.length && (firstWarnings.length < 10 || sequence < firstWarnings[9].sequence)) {
+        firstWarnings = firstWarnings.concat(content.warnings.slice(0, 10).map((message) => ({ sequence, message })))
+          .sort((a, b) => a.sequence - b.sequence).slice(0, 10);
+      }
+      const { id, title, source, url } = meta;
+      const html = layout(base, `${title} · ${site.title}`, sidebar(base, { current: id, source }), content.html, content.hasMath);
+      await save(url.slice(base.pathname.length), html);
+      htmlBytes += Buffer.byteLength(html);
+    }
+    type RenderContext = { percent: number; entry?: ReturnType<NonNullable<typeof cached>["entry"]> };
+    async function* prepareConversations(): AsyncGenerator<RenderJob<RenderContext>> {
+      let completedInput = 0;
+      for (const { files, restore } of fileGroups) {
+        for (const file of files) {
+          signal.throwIfAborted();
+          const records = await readRecords(archive, file);
+          const size = sizes.get(file)!;
+          for (let index = 0; index < records.length; index++) {
+            signal.throwIfAborted();
+            const conversation = restore(records[index], attachments);
+            records[index] = undefined;
+            const path = conversationPath(conversation);
+            if (paths.has(path)) throw new Error(`Duplicate conversation URL ${path}.`);
+            paths.add(path);
+            const started = performance.now();
+            const resolved = await resolveAttachments(conversation, copyAttachment);
+            attachmentTime += performance.now() - started;
+            const input = { conversation, resolved };
+            const json = cached ? JSON.stringify(input) : undefined;
+            const entry = json === undefined ? undefined : cached?.entry(conversation, json);
+            const hit = await entry?.read();
+            const percent = (completedInput + size * ((index + 1) / records.length)) / totalInput * 100;
+            const context = { percent, entry };
+            yield hit ? { context, hit } : { context, input, json };
+          }
+          completedInput += size;
         }
-        completedInput += size;
       }
     }
-  }
-  const renderResult = await renderInOrder(prepareConversations(), {
-    base: base.href, cache: render.cache ? renderCache : undefined, mermaidVersion: mermaid.version,
-    refresh: refreshRender, work,
-  }, renderLimit, async ({ entry, percent }, result, hit, sequence) => {
-    if (hit) {
-      hits++;
-    } else {
-      await entry?.write(result);
-      regenerated++;
-    }
-    const { html, meta, requests, insertions, warnings, search } = result;
-    if (requests.length) await math.add({ html, meta, requests, insertions, warnings }, sequence);
-    else await writeConversationPage(result, { html, warnings, hasMath: false }, sequence);
-    display.push(meta);
-    const bytes = Buffer.byteLength(JSON.stringify(search));
-    if (searchBatch.length >= 96 || batchBytes + bytes > 2 * 1024 * 1024) await flushSearchBatch();
-    searchBatch.push(search);
-    batchBytes += bytes;
-    if (performance.now() >= statusAt) {
-      console.log(`Prepared ${display.length.toLocaleString("en")} conversation fragments (${percent.toFixed(1)}% of input) · ${seconds()} s · ${hits} cache hits, ${regenerated} regenerated`);
-      statusAt = performance.now() + 5000;
-    }
-  });
-  const mathStarted = performance.now();
-  let mathPageWrites = 0;
-  const mathResult = await math.finish(async (page, content, sequence) => {
-    const started = performance.now();
-    await writeConversationPage(page, content, sequence);
-    mathPageWrites += performance.now() - started;
-  });
-  if (mathResult.css) await writeMathAssets(staging, mathResult.css);
-  const mathTime = performance.now() - mathStarted - mathPageWrites;
-  for (const { message } of firstWarnings) console.warn(message);
-  if (warnings) console.log(`Rendered with ${warnings} Markdown or renderer warning(s). Unsupported content falls back to text.`);
-  await flushSearchBatch();
-  console.log(`Rendered ${display.length.toLocaleString("en")} conversations (100.0% of input) · ${seconds()} s · ${mib(htmlBytes)} HTML`);
-  console.log(`Conversation render cache: ${hits} hits, ${regenerated} regenerated.${mathResult.reused ? " Reused MathJax cache." : ""}`);
-  const duration = (milliseconds: number) => `${(milliseconds / 1000).toFixed(2)} s`;
-  console.log(`Rendering stage: ${duration(performance.now() - renderStarted)} elapsed · actual parallelism ${renderResult.parallelism} (${renderResult.workers} workers)`);
-  console.log(`Rendering operations (cumulative): conversations ${duration(renderResult.elapsed)} · math ${duration(mathTime)} · attachments ${duration(attachmentTime)}`);
+    const renderResult = await renderInOrder(prepareConversations(), {
+      base: base.href, cache: render.cache ? renderCache : undefined, mermaidVersion: mermaid.version,
+      refresh: refreshRender, work,
+    }, renderLimit, signal, async ({ entry, percent }, result, hit, sequence) => {
+      if (hit) {
+        hits++;
+      } else {
+        await entry?.write(result);
+        regenerated++;
+      }
+      const { html, meta, requests, insertions, warnings, search } = result;
+      if (requests.length) await math.add({ html, meta, requests, insertions, warnings }, sequence);
+      else await writeConversationPage(result, { html, warnings, hasMath: false }, sequence);
+      display.push(meta);
+      const bytes = Buffer.byteLength(JSON.stringify(search));
+      if (searchBatch.length >= 96 || batchBytes + bytes > 2 * 1024 * 1024) await flushSearchBatch();
+      searchBatch.push(search);
+      batchBytes += bytes;
+      if (performance.now() >= statusAt) {
+        console.log(`Prepared ${display.length.toLocaleString("en")} conversation fragments (${percent.toFixed(1)}% of input) · ${seconds()} s · ${hits} cache hits, ${regenerated} regenerated`);
+        statusAt = performance.now() + 5000;
+      }
+    });
+    const mathStarted = performance.now();
+    let mathPageWrites = 0;
+    const mathResult = await math.finish(async (page, content, sequence) => {
+      const started = performance.now();
+      await writeConversationPage(page, content, sequence);
+      mathPageWrites += performance.now() - started;
+    });
+    if (mathResult.css) await writeMathAssets(staging, mathResult.css, signal);
+    const mathTime = performance.now() - mathStarted - mathPageWrites;
+    for (const { message } of firstWarnings) console.warn(message);
+    if (warnings) console.log(`Rendered with ${warnings} Markdown or renderer warning(s). Unsupported content falls back to text.`);
+    await flushSearchBatch();
+    console.log(`Rendered ${display.length.toLocaleString("en")} conversations (100.0% of input) · ${seconds()} s · ${mib(htmlBytes)} HTML`);
+    console.log(`Conversation render cache: ${hits} hits, ${regenerated} regenerated.${mathResult.reused ? " Reused MathJax cache." : ""}`);
+    const duration = (milliseconds: number) => `${(milliseconds / 1000).toFixed(2)} s`;
+    console.log(`Rendering stage: ${duration(performance.now() - renderStarted)} elapsed · actual parallelism ${renderResult.parallelism} (${renderResult.workers} workers)`);
+    console.log(`Rendering operations (cumulative): conversations ${duration(renderResult.elapsed)} · math ${duration(mathTime)} · attachments ${duration(attachmentTime)}`);
 
-  const chatgpt = display.filter((doc) => doc.source === "chatgpt")
-    .sort((a, b) => b.published.localeCompare(a.published));
-  const codex = display.filter((doc) => doc.source === "codex");
-  const ordered = [...chatgpt, ...codex];
-  const { data: listData, pages } = await writeConversationLists(staging, base, ordered,
-    { chatgpt: chatgpt.length, codex: codex.length });
-  await writeAssets(staging, listData);
-  await save("404.html", notFoundPage(base));
+    const chatgpt = display.filter((doc) => doc.source === "chatgpt")
+      .sort((a, b) => b.published.localeCompare(a.published));
+    const codex = display.filter((doc) => doc.source === "codex");
+    const ordered = [...chatgpt, ...codex];
+    const { data: listData, pages } = await writeConversationLists(staging, base, ordered,
+      { chatgpt: chatgpt.length, codex: codex.length }, signal);
+    await writeAssets(staging, listData, signal);
+    await save("404.html", notFoundPage(base));
 
-  const segmentFiles: string[][] = searchInputs.map(() => []);
-  console.log(`Segmenting ${display.length.toLocaleString("en")} conversations in ${searchInputs.length} work batches · ${seconds()} s`);
-  await segmentBatches(async function* () {
-    for (const path of searchInputs) yield JSON.parse(await readFile(path, "utf8")) as SearchDocument[];
-  }, search, {
-    browsers, cacheDirectory: searchCache, workDirectory: work,
-    refresh: args.includes("--refresh-search-cache"),
-  }, async (browser, batch, documents) => {
-    const path = join(searchDirectory, `segments-${batch}-${browser}.json`);
-    await writeFile(path, JSON.stringify(documents));
-    segmentFiles[batch][browser] = path;
-  });
-  console.log(`Merging search tokens · ${seconds()} s`);
-  const ids = ordered.map(({ id }) => id);
-  const runs = await buildRuns(work, segmentFiles, new Map(ids.map((id, index) => [id, ids.length - 1 - index])));
-  const manifest = await writeSearchManifest(join(staging, "search"), ordered,
-    (kind) => streamShards(searchDirectory, runs[kind], kind));
-  const bytes = await outputBytes(staging);
-  await publish(staging, work);
-  published = true;
-  if (search.cache) await cleanSearchCache(searchCache, ids);
-  await cached?.clean();
-  await math.clean();
-  const peak = mib(process.resourceUsage().maxRSS * 1024);
-  console.log(`Built ${chatgpt.length} ChatGPT and ${codex.length} Codex conversations, plus ${pages} list pages, in ${seconds()} s.`);
-  console.log(`Output: ${mib(bytes)} · peak Node RSS: ${peak} · search shards: ${searchKinds.map((kind) => `${manifest[kind].length} ${kind}`).join(", ")}.`);
-} finally {
-  try {
-    if (work) {
-      const previous = join(work, "previous");
-      const needsRecovery = !published && await stat(previous).then(() => true, (error: NodeJS.ErrnoException) => {
-        if (error.code !== "ENOENT") throw error;
-        return false;
-      });
-      if (needsRecovery) console.error(`The previous output is still available at ${previous}.`);
-      else await rm(work, { recursive: true, force: true });
-    }
+    const segmentFiles: string[][] = searchInputs.map(() => []);
+    console.log(`Segmenting ${display.length.toLocaleString("en")} conversations in ${searchInputs.length} work batches · ${seconds()} s`);
+    await segmentBatches(async function* () {
+      for (const path of searchInputs) {
+        signal.throwIfAborted();
+        yield JSON.parse(await readFile(path, "utf8")) as SearchDocument[];
+      }
+    }, search, {
+      browsers, cacheDirectory: searchCache, workDirectory: work, signal,
+      refresh: args.includes("--refresh-search-cache"),
+    }, async (browser, batch, documents) => {
+      const path = join(searchDirectory, `segments-${batch}-${browser}.json`);
+      await writeFile(path, JSON.stringify(documents));
+      segmentFiles[batch][browser] = path;
+    });
+    console.log(`Merging search tokens · ${seconds()} s`);
+    const ids = ordered.map(({ id }) => id);
+    const runs = await buildRuns(work, segmentFiles, new Map(ids.map((id, index) => [id, ids.length - 1 - index])), signal);
+    const manifest = await writeSearchManifest(join(staging, "search"), ordered,
+      (kind) => streamShards(searchDirectory, runs[kind], kind, signal), signal);
+    const bytes = await outputBytes(staging, signal);
+    signal.throwIfAborted();
+    // Finish publishing or rolling back once the first rename starts.
+    await publish(staging, work);
+    published = true;
+    signal.throwIfAborted();
+    if (search.cache) await cleanSearchCache(searchCache, ids, signal);
+    await cached?.clean(signal);
+    signal.throwIfAborted();
+    await math.clean();
+    const peak = mib(process.resourceUsage().maxRSS * 1024);
+    console.log(`Built ${chatgpt.length} ChatGPT and ${codex.length} Codex conversations, plus ${pages} list pages, in ${seconds()} s.`);
+    console.log(`Output: ${mib(bytes)} · peak Node RSS: ${peak} · search shards: ${searchKinds.map((kind) => `${manifest[kind].length} ${kind}`).join(", ")}.`);
   } finally {
-    await lock.close();
-    await rm(lockPath, { force: true });
+    const previous = join(work, "previous");
+    const needsRecovery = !published && await lstat(previous).then(() => true, (error: NodeJS.ErrnoException) => {
+      if (error.code !== "ENOENT") throw error;
+      return false;
+    });
+    if (needsRecovery) console.error(`The previous output is still available at ${previous}.`);
+    else await rm(work, { recursive: true, force: true });
   }
-}
+});

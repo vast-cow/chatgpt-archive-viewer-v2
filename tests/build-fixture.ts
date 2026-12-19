@@ -1,4 +1,4 @@
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { readdirSync, writeFileSync } from "node:fs";
 import { cp, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -60,6 +60,14 @@ export async function createBuildFixture(t: TestContext, includeConversations = 
       chatRecord(`older-${index}`, `Older conversation ${index}`, "An older item", undefined, 1700000000 - index))));
   }
 
+  function writeManifest() {
+    const files = (folder: string) => readdirSync(join(archive, folder)).filter((name) => name.endsWith(".json"))
+      .map((name) => folder + "/" + name);
+    writeFileSync(join(archive, "export_manifest.json"), JSON.stringify({ logical_files: {
+      "conversations.json": { files: files("chatgpt") }, "codex.json": { files: files("codex") }, ...extra,
+    } }));
+  }
+
   return {
     directory, archive, chatgpt, codex, output, cache, work, attachment, writeChat,
     configure(search: SearchConfig, basePath = "/") {
@@ -67,13 +75,15 @@ export async function createBuildFixture(t: TestContext, includeConversations = 
         `\nObject.assign(search, ${JSON.stringify(search)});\nsite.basePath = ${JSON.stringify(basePath)};\n`);
     },
     build(args: string[] = [], path = process.env.PATH) {
-      const files = (folder: string) => readdirSync(join(archive, folder)).filter((name) => name.endsWith(".json"))
-        .map((name) => folder + "/" + name);
-      writeFileSync(join(archive, "export_manifest.json"), JSON.stringify({ logical_files: {
-        "conversations.json": { files: files("chatgpt") }, "codex.json": { files: files("codex") }, ...extra,
-      } }));
+      writeManifest();
       return spawnSync(process.execPath, ["src/build/main.ts", ...args], {
         cwd: directory, env: { ...process.env, PATH: path }, encoding: "utf8", timeout: 110_000,
+      });
+    },
+    startBuild(args: string[] = []) {
+      writeManifest();
+      return spawn(process.execPath, ["src/build/main.ts", ...args], {
+        cwd: directory, stdio: ["ignore", "pipe", "pipe"],
       });
     },
   };

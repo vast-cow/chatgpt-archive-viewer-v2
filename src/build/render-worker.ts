@@ -10,7 +10,7 @@ const port = parentPort!;
 const base = new URL(options.base);
 const renderers = await createRenderers(options.cache, options.mermaidVersion, options.refresh, options.work);
 
-port.on("message", async ({ sequence, input, inputFile }: WorkerJob) => {
+async function render({ sequence, input, inputFile }: WorkerJob) {
   const { conversation, resolved } = JSON.parse(input ?? await readFile(inputFile!, "utf8")) as RenderInput;
   if (inputFile) await rm(inputFile);
   const start = performance.now();
@@ -19,4 +19,16 @@ port.on("message", async ({ sequence, input, inputFile }: WorkerJob) => {
   const file = await spillResult(options.work, sequence, result);
   const response: WorkerResult = { sequence, elapsed, ...(file ? { file } : { result }) };
   port.postMessage(response);
+}
+
+let active: Promise<void> | undefined;
+port.on("message", async (job: WorkerJob | null) => {
+  if (job) {
+    active = render(job);
+    await active;
+  } else {
+    await active;
+    renderers.dispose();
+    port.close();
+  }
 });

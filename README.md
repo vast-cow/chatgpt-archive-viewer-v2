@@ -13,6 +13,8 @@ Run `npm run build` to generate `dist/` or `npm run serve` to serve an existing 
 
 Run `npm run check` for type checking, `npm test` for automated verification, or `npm run clean` to remove the build output and caches. Tests use synthetic data and temporary build directories. The browser tests run in every enabled search browser.
 
+On Linux, `npm run build` and `npm run clean` require the util-linux `flock` command on `PATH`. Only one build or clean can run at a time. If a build is forcibly terminated on Linux, the next build or clean recovers any previous output left mid-replacement and removes abandoned build work.
+
 The build reads `archive/` without modifying it and copies referenced files into `dist/`. Keep the input, output, and caches private. The viewer displays supported local image files and provides download links for other attachments.
 
 List pages include up to 50 conversations in the HTML, with pagination links that work without JavaScript. Conversation pages load the first batch for their service when the sidebar is visible. On mobile, open **Conversations** to load it. Use **Load more** to fetch the next batch. Tabs with the same range share a JSON file under `list/<list-data-hash>/`, and the local preview caches these files for one year.

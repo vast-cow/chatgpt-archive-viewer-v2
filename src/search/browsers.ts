@@ -29,19 +29,22 @@ async function executable(path: string): Promise<boolean> {
   }
 }
 
-async function findCommand(command: string) {
+async function findCommand(command: string, signal?: AbortSignal) {
   const paths = command.includes("/") ? [resolve(command)] :
     (process.env.PATH ?? "").split(delimiter).map((directory) => resolve(directory, command));
   for (const path of paths) {
+    signal?.throwIfAborted();
     if (await executable(path)) return path;
   }
 }
 
-async function findMiniBrowser() {
+async function findMiniBrowser(signal?: AbortSignal) {
   for (const root of ["/usr/libexec", "/usr/lib", "/usr/lib64", "/usr/local/libexec", "/usr/local/lib"]) {
+    signal?.throwIfAborted();
     const directories = await readdir(root).catch(() => []);
     for (const parent of [root, ...directories.filter((name) => name.includes("-linux-")).map((name) => join(root, name))]) {
       for (const api of ["webkitgtk-6.0", "webkit2gtk-4.1", "webkit2gtk-4.0"]) {
+        signal?.throwIfAborted();
         const path = join(parent, api, "MiniBrowser");
         if (await executable(path)) return path;
       }
@@ -49,7 +52,7 @@ async function findMiniBrowser() {
   }
 }
 
-export async function findBrowsers(config: SearchConfig) {
+export async function findBrowsers(config: SearchConfig, signal?: AbortSignal) {
   const enabled = searchBrowserNames.filter((name) => config.browsers[name] !== false);
   if (!enabled.length) throw new Error("All search browsers are disabled. Enable at least one browser.");
   const browsers: Browser[] = [];
@@ -58,20 +61,20 @@ export async function findBrowsers(config: SearchConfig) {
     const setting = config.browsers[name];
     let path: string | undefined;
     if (typeof setting === "string") {
-      path = setting && await findCommand(setting);
+      path = setting && await findCommand(setting, signal);
     } else {
       for (const command of commands[name]) {
-        path = await findCommand(command);
+        path = await findCommand(command, signal);
         if (path) break;
       }
-      if (!path && name === "webkitgtk") path = await findMiniBrowser();
+      if (!path && name === "webkitgtk") path = await findMiniBrowser(signal);
     }
     if (!path) {
       const expected = typeof setting === "string" ? JSON.stringify(setting) : commands[name].join(" or ");
       missing.push(`${name} (${expected} is missing or cannot be executed)`);
     }
     if (name === "webkitgtk") {
-      const xvfb = await findCommand("Xvfb");
+      const xvfb = await findCommand("Xvfb", signal);
       if (!xvfb) missing.push("Xvfb (required by webkitgtk)");
       if (xvfb && path) browsers.push({ name, executable: path, xvfb });
     } else if (path) {
@@ -164,6 +167,7 @@ export async function withBrowser<T>(
   try {
     signal.throwIfAborted();
     await mkdir(profile, { recursive: true });
+    signal.throwIfAborted();
     if (name === "webkitgtk") {
       display = start(browser.xvfb, ["-displayfd", "3", "-screen", "0", "1024x768x24", "-nolisten", "tcp"], env, true);
       const ready = new Promise<string>((resolve, reject) => {
@@ -179,6 +183,7 @@ export async function withBrowser<T>(
     }
 
     // The command-line version probe does not open a page or a browsing session.
+    signal.throwIfAborted();
     const probe = start(path, ["--version"], env);
     let version: string;
     try {

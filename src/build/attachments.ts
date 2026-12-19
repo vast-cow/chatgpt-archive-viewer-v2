@@ -31,7 +31,7 @@ function imageExtension(bytes: Buffer): string | undefined {
   if (bytes.toString("ascii", 4, 12) === "ftypavif") return "avif";
 }
 
-export function publishAttachments(archive: Archive, directory: string) {
+export function publishAttachments(archive: Archive, directory: string, signal: AbortSignal) {
   const paths = new Map<string, PublishedAttachment>();
   const published = new Set<string>();
   async function publish(path: string): Promise<PublishedAttachment> {
@@ -48,15 +48,20 @@ export function publishAttachments(archive: Archive, directory: string) {
       await handle.close();
     }
     const hash = createHash("sha256");
-    for await (const chunk of createReadStream(located)) hash.update(chunk);
+    for await (const chunk of createReadStream(located)) {
+      signal.throwIfAborted();
+      hash.update(chunk);
+    }
     const file = hash.digest("hex") + "." + (ext ?? "bin");
     if (!published.has(file)) {
+      signal.throwIfAborted();
       await copyFile(located, join(directory, file));
       published.add(file);
     }
     return { name: "", file, image: Boolean(ext) };
   }
   return async ({ name, path }: Attachment): Promise<PublishedAttachment> => {
+    signal.throwIfAborted();
     if (!path) return { name };
     let entry = paths.get(path);
     if (!entry) {

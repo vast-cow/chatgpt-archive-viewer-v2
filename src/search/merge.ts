@@ -13,14 +13,16 @@ type Posting = [document: number, field: number, count: number];
 type Term = [term: string, postings: Posting[]];
 
 export async function buildRuns(
-  directory: string, inputs: string[][], positions: ReadonlyMap<string, number>,
+  directory: string, inputs: string[][], positions: ReadonlyMap<string, number>, signal: AbortSignal,
 ) {
   const runs: Record<SearchKind, string[]> = { title: [], text: [], code: [] };
   for (const [group, inputsForGroup] of inputs.entries()) {
+    signal.throwIfAborted();
     const batches: SegmentedDocument[][] = await Promise.all(inputsForGroup.map(async (path) =>
       JSON.parse(await readFile(path, "utf8"))));
     const documents = combineSegmentations(batches);
     for (const kind of searchKinds) {
+      signal.throwIfAborted();
       const fields = fieldsFor(kind);
       const terms = new Map<string, Posting[]>();
       for (const doc of documents) {
@@ -75,7 +77,8 @@ function shift(queue: Cursor[]) {
   return first;
 }
 
-async function* mergeRuns(paths: string[]): AsyncGenerator<Term> {
+async function* mergeRuns(paths: string[], signal: AbortSignal): AsyncGenerator<Term> {
+  signal.throwIfAborted();
   const inputs = paths.map((path) => {
     const input = createReadStream(path, { highWaterMark: 8 * 1024 });
     return { input, reader: createInterface({ input, crlfDelay: Infinity }) };
@@ -89,6 +92,7 @@ async function* mergeRuns(paths: string[]): AsyncGenerator<Term> {
     }));
     for (const cursor of cursors) if (cursor) insert(queue, cursor);
     while (queue.length) {
+      signal.throwIfAborted();
       const term = queue[0].row[0];
       const postings: Posting[] = [];
       while (queue[0]?.row[0] === term) {
@@ -109,19 +113,20 @@ async function* mergeRuns(paths: string[]): AsyncGenerator<Term> {
 
 const mergeFanIn = 128;
 
-async function consolidate(directory: string, paths: string[], kind: SearchKind) {
+async function consolidate(directory: string, paths: string[], kind: SearchKind, signal: AbortSignal) {
   for (let pass = 0; paths.length > mergeFanIn; pass++) {
     const next: string[] = [];
     for (let offset = 0; offset < paths.length; offset += mergeFanIn) {
       const run = join(directory, `merge-${kind}-${pass}-${offset}.ndjson`);
       let buffer = "";
-      for await (const row of mergeRuns(paths.slice(offset, offset + mergeFanIn))) {
+      for await (const row of mergeRuns(paths.slice(offset, offset + mergeFanIn), signal)) {
         buffer += JSON.stringify(row) + "\n";
         if (buffer.length >= 256 * 1024) {
           await writeFile(run, buffer, { flag: "a" });
           buffer = "";
         }
       }
+      signal.throwIfAborted();
       await writeFile(run, buffer, { flag: "a" });
       next.push(run);
     }
@@ -130,7 +135,7 @@ async function consolidate(directory: string, paths: string[], kind: SearchKind)
   return paths;
 }
 
-export async function* streamShards(directory: string, paths: string[], kind: SearchKind) {
+export async function* streamShards(directory: string, paths: string[], kind: SearchKind, signal: AbortSignal) {
   const fields = fieldsFor(kind);
   function* serialize(rows: Term[], end: string | null): Generator<{
     shard: { start: string; end: string | null; file: string; size: number }; json: string;
@@ -158,10 +163,10 @@ export async function* streamShards(directory: string, paths: string[], kind: Se
     }
   }
 
-  const runs = await consolidate(directory, paths, kind);
+  const runs = await consolidate(directory, paths, kind, signal);
   let rows: Term[] = [];
   let estimatedSize = 0;
-  for await (const row of mergeRuns(runs)) {
+  for await (const row of mergeRuns(runs, signal)) {
     if (rows.length && estimatedSize >= 125_000) {
       yield* serialize(rows, row[0]);
       rows = [];

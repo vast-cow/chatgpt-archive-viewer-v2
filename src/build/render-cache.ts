@@ -26,8 +26,8 @@ async function readOptional(path: string) {
   }
 }
 
-async function atomicWrite(path: string, contents: string) {
-  const temporary = `${path}.${randomUUID()}.tmp`;
+async function atomicWrite(path: string, contents: string, work: string) {
+  const temporary = join(work, `conversation-${randomUUID()}.tmp`);
   try {
     await writeFile(temporary, contents, { mode: 0o600 });
     await rename(temporary, path);
@@ -36,7 +36,7 @@ async function atomicWrite(path: string, contents: string) {
   }
 }
 
-export async function openRenderCache(root: string, directory: string, base: URL, refresh: boolean) {
+export async function openRenderCache(root: string, directory: string, base: URL, refresh: boolean, work: string) {
   const sources = await Promise.all(implementation.map(async (file) => digest(await readFile(join(root, file)))));
   const versions = await Promise.all(libraries.map(async (name) =>
     JSON.parse(await readFile(join(root, "node_modules", name, "package.json"), "utf8")).version));
@@ -75,12 +75,13 @@ export async function openRenderCache(root: string, directory: string, base: URL
         },
         async write(result: RenderedConversation) {
           const data = JSON.stringify(result);
-          await atomicWrite(path, `{"key":"${key}","hash":"${digest(data)}","result":${data}}`);
+          await atomicWrite(path, `{"key":"${key}","hash":"${digest(data)}","result":${data}}`, work);
         },
       };
     },
-    async clean() {
+    async clean(signal: AbortSignal) {
       for (const name of await readdir(directory)) {
+        signal.throwIfAborted();
         if (filenamePattern.test(name) && !active.has(name)) await rm(join(directory, name), { force: true });
       }
     },

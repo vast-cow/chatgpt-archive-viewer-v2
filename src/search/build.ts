@@ -123,9 +123,12 @@ export function hashedName(stem: string, json: string): string {
 export async function writeSearchManifest(
   directory: string, display: readonly DisplayDocument[],
   shards: (kind: SearchKind) => AsyncIterable<{ shard: SearchShard; json: string }>,
+  signal?: AbortSignal,
 ) {
+  signal?.throwIfAborted();
   await mkdir(directory, { recursive: true });
   async function writeDetails(stem: string, entries: readonly DisplayDocument[]) {
+    signal?.throwIfAborted();
     const json = JSON.stringify(entries.map(({ title, description, url }) => ({ title, description, url })));
     const file = hashedName(stem, json);
     await writeFile(join(directory, file), json);
@@ -146,11 +149,13 @@ export async function writeSearchManifest(
   }
   for (const kind of searchKinds) {
     for await (const { shard, json } of shards(kind)) {
+      signal?.throwIfAborted();
       files[kind].push(shard);
       await writeFile(join(directory, shard.file), json);
     }
   }
   const manifest: SearchManifest = { ...files, generation: contentHash(JSON.stringify(files)) };
+  signal?.throwIfAborted();
   await writeFile(join(directory, "manifest.json"), JSON.stringify(manifest));
   return manifest;
 }

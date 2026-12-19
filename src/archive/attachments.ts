@@ -17,12 +17,13 @@ export function attachmentKey(pointer: string): string {
   return pointer.replace(/^(?:sediment|file-service):\/\//, "").replace(/\.dat$/i, "");
 }
 
-export async function loadAttachments(archive: Archive) {
+export async function loadAttachments(archive: Archive, signal?: AbortSignal) {
   const library = new Map<string, LibraryFile>();
   const origins = new Map<string, LibraryFile[]>();
   const names = new Map<string, string>();
   const storage = new Map(archive.assetPaths);
   for (const file of archive.files("conversation_asset_file_names.json")) {
+    signal?.throwIfAborted();
     const data = await archive.read(file);
     if (!data || typeof data !== "object" || Array.isArray(data) ||
         Object.values(data).some((value) => typeof value !== "string")) {
@@ -34,6 +35,7 @@ export async function loadAttachments(archive: Archive) {
     }
   }
   for (const file of archive.files("library_files.json")) {
+    signal?.throwIfAborted();
     for (const entry of await readRecords(archive, file) as LibraryFile[]) {
       if (entry.id) library.set(entry.id, entry);
       if (entry.file_id) library.set(attachmentKey(entry.file_id), entry);

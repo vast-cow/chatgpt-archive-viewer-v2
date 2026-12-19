@@ -22,8 +22,10 @@ function signalChange() {
 }
 
 export async function renderInOrder<Context>(
-  input: AsyncGenerator<RenderJob<Context>>, options: WorkerOptions, limit: number, collect: Collect<Context>,
+  input: AsyncGenerator<RenderJob<Context>>, options: WorkerOptions, limit: number, signal: AbortSignal,
+  collect: Collect<Context>,
 ) {
+  signal.throwIfAborted();
   let elapsed = 0;
   if (limit === 1) {
     let renderers: Awaited<ReturnType<typeof import("../markdown/renderers.ts").createRenderers>> | undefined;
@@ -31,6 +33,7 @@ export async function renderInOrder<Context>(
     const base = new URL(options.base);
     try {
       for await (const job of input) {
+        signal.throwIfAborted();
         if (job.hit) {
           await collect(job.context, job.hit, true, sequence++);
           continue;
@@ -39,9 +42,11 @@ export async function renderInOrder<Context>(
           const { createRenderers } = await import("../markdown/renderers.ts");
           renderers = await createRenderers(options.cache, options.mermaidVersion, options.refresh, options.work);
         }
+        signal.throwIfAborted();
         const start = performance.now();
         const result = await renderConversation(job.input.conversation, base, renderers, job.input.resolved);
         elapsed += performance.now() - start;
+        signal.throwIfAborted();
         await collect(job.context, result, false, sequence++);
       }
     } finally {
@@ -52,7 +57,7 @@ export async function renderInOrder<Context>(
 
   const entries = new Map<number, { context: Context; hit: boolean; output?: StoredResult }>();
   const waiting: Waiting[] = [];
-  const workers: Worker[] = [];
+  const workers = new Map<Worker, Promise<void>>();
   const idle: Worker[] = [];
   const running = new Map<Worker, { sequence: number; bytes: number }>();
   let next = 0;
@@ -61,17 +66,17 @@ export async function renderInOrder<Context>(
   let blocked: Waiting | undefined;
   let done = false;
   let closing = false;
-  let failure: Error | undefined;
+  let failure: unknown;
   let changed = signalChange();
 
-  function fail(error: Error) {
+  function fail(error: unknown) {
     failure ??= error;
     changed.notify();
   }
 
   function startWorker() {
     const worker = new Worker(new URL("./render-worker.ts", import.meta.url), { workerData: options });
-    workers.push(worker);
+    workers.set(worker, new Promise<void>((resolve) => worker.once("exit", () => resolve())));
     worker.on("error", (error) => fail(new Error("Conversation render worker failed.", { cause: error })));
     worker.on("exit", (code) => {
       if (!closing) fail(new Error(`Conversation render worker exited unexpectedly (code ${code}).`));
@@ -119,9 +124,11 @@ export async function renderInOrder<Context>(
   async function drain() {
     let entry = entries.get(next);
     while (entry?.output) {
+      if (failure) throw failure;
       const { output } = entry;
       const result = output.result ?? JSON.parse(await readFile(output.file!, "utf8")) as RenderedConversation;
       if (output.file) await rm(output.file);
+      if (failure) throw failure;
       await collect(entry.context, result, entry.hit, next);
       entries.delete(next++);
       if (failure) throw failure;
@@ -129,12 +136,15 @@ export async function renderInOrder<Context>(
     }
   }
 
+  const interrupt = () => fail(signal.reason);
+  signal.addEventListener("abort", interrupt, { once: true });
   try {
     for (;;) {
       if (failure) throw failure;
       await drain();
       // This window includes jobs being prepared or rendered and completed results waiting for earlier input.
       while (!done && !blocked && inputBytes < inputLimit && entries.size < 4 * limit) {
+        if (failure) throw failure;
         const step = await input.next();
         if (failure) throw failure;
         if (step.done) {
@@ -170,8 +180,11 @@ export async function renderInOrder<Context>(
     }
   } finally {
     closing = true;
-    await Promise.all(workers.map((worker) => worker.terminate()));
+    signal.removeEventListener("abort", interrupt);
+    // Each worker finishes its admitted render and any writes before closing its port.
+    for (const worker of workers.keys()) worker.postMessage(null);
+    await Promise.all(workers.values());
     await input.return(undefined);
   }
-  return { parallelism: workers.length, workers: workers.length, elapsed };
+  return { parallelism: workers.size, workers: workers.size, elapsed };
 }
