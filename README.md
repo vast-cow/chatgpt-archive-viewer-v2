@@ -21,6 +21,8 @@ List pages include up to 50 conversations in the HTML, with pagination links tha
 
 The build reuses conversation HTML fragments, search text, and MathJax results from `.cache/render/`. It resolves attachments and generates the shared page layout on every build. Use `npm run build -- --refresh-render-cache` to regenerate rendering data. Set `render.cache` in `site.config.ts` to `false` to skip render cache reads, writes, and cleanup. Search caching has its own settings and refresh flag.
 
+Set `render.concurrency` to a positive integer to limit simultaneous conversation renders. The default is four or the CPU parallelism available to Node.js, whichever is lower. Set it to `1` to render on the main thread. Build logs show the parallelism used, cache hits, and cumulative operation times alongside rendering-stage elapsed time.
+
 For an archive whose generated HTML is about 1.05 GiB, plan for at least 1 GiB of additional cache space, plus temporary space while a build stages the next output. `npm run clean` removes the rendering cache along with the build output and search cache.
 
 ## Search browsers

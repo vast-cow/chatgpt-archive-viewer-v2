@@ -39,6 +39,7 @@ async function readStylesheet(path: string, key: string, count: number): Promise
       if (index === -1) {
         if (line !== key) return;
       } else if (index < count) {
+        if (!line.startsWith('{"html":"') && !line.startsWith('{"error":"')) return;
         hash.update(line).update("\n");
       } else if (index === count) {
         const trailer = JSON.parse(line) as { css?: string | null; hash?: string } | null;
@@ -83,7 +84,7 @@ export function queueMath(root: string, work: string, cachePath: string | undefi
           readFile(new URL("../markdown/math.ts", import.meta.url), "utf8"),
         ]);
         key = orderedMath.update(JSON.stringify([
-          format, mathSettings, JSON.parse(mathjax).version, JSON.parse(fonts).version, implementation,
+          format, mathSettings, JSON.parse(mathjax).version, JSON.parse(fonts).version, implementation, process.version,
         ])).digest("hex");
       }
       const cachedCss = cachePath && !refresh ? await readStylesheet(cachePath, key, count) : undefined;

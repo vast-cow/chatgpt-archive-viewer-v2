@@ -21,7 +21,7 @@ const diagramThemeVariables = {
 };
 const aliases: Record<string, string> = { cmd: "bat", conf: "ini", "c++": "cpp", ssh: "ssh-config" };
 
-export async function createRenderers(cache: string | undefined, mermaidVersion: string, refresh = false) {
+export async function createRenderers(cache: string | undefined, mermaidVersion: string, refresh = false, work = cache) {
   if (cache) await mkdir(cache, { recursive: true });
   mermaid.initialize(diagramSettings);
   const themes = { light: "github-light", dark: "github-dark" } as const;
@@ -57,7 +57,7 @@ export async function createRenderers(cache: string | undefined, mermaidVersion:
       svg = svg.replace(/^<svg /, '<svg data-mermaid-palette="site" ');
     }
     if (!file) return svg;
-    const temp = `${file}.${randomUUID()}.tmp`;
+    const temp = join(work!, `mermaid-${randomUUID()}.tmp`);
     try {
       await writeFile(temp, svg);
       await rename(temp, file);

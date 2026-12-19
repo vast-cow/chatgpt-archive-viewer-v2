@@ -2,7 +2,6 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdir, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { Conversation } from "../archive/types.ts";
-import type { PublishedAttachment } from "./attachments.ts";
 import type { RenderedConversation } from "./conversation.ts";
 
 const format = 1;
@@ -19,7 +18,7 @@ function digest(value: string | Buffer) {
   return createHash("sha256").update(value).digest("hex");
 }
 
-export async function readOptional(path: string) {
+async function readOptional(path: string) {
   try {
     return await readFile(path, "utf8");
   } catch (error) {
@@ -27,7 +26,7 @@ export async function readOptional(path: string) {
   }
 }
 
-export async function atomicWrite(path: string, contents: string) {
+async function atomicWrite(path: string, contents: string) {
   const temporary = `${path}.${randomUUID()}.tmp`;
   try {
     await writeFile(temporary, contents, { mode: 0o600 });
@@ -41,17 +40,17 @@ export async function openRenderCache(root: string, directory: string, base: URL
   const sources = await Promise.all(implementation.map(async (file) => digest(await readFile(join(root, file)))));
   const versions = await Promise.all(libraries.map(async (name) =>
     JSON.parse(await readFile(join(root, "node_modules", name, "package.json"), "utf8")).version));
-  const signature = digest(JSON.stringify([format, base.pathname, sources, versions]));
+  const signature = digest(JSON.stringify([format, base.pathname, sources, versions, process.version]));
   await mkdir(directory, { recursive: true });
   const active = new Set<string>();
 
   return {
-    entry(conversation: Conversation, resolved: PublishedAttachment[][]) {
+    entry(conversation: Conversation, input: string) {
       const id = `${conversation.source}/${conversation.id}`;
       const name = digest(id) + ".json";
       active.add(name);
       const path = join(directory, name);
-      const key = digest(JSON.stringify([signature, conversation, resolved]));
+      const key = createHash("sha256").update(signature).update("\n").update(input).digest("hex");
       return {
         async read(): Promise<RenderedConversation | undefined> {
           if (refresh) return;
@@ -65,7 +64,11 @@ export async function openRenderCache(root: string, directory: string, base: URL
           const data = contents.slice(hashEnd + suffix.length, -1);
           if (digest(data) !== contents.slice(prefix.length, hashEnd)) return;
           try {
-            return JSON.parse(data) as RenderedConversation;
+            const result = JSON.parse(data) as Partial<RenderedConversation> | null;
+            if (typeof result?.html === "string" && result.meta?.id === id && result.search?.id === id &&
+                Array.isArray(result.requests) && Array.isArray(result.insertions) && Array.isArray(result.warnings)) {
+              return result as RenderedConversation;
+            }
           } catch (error) {
             if (!(error instanceof SyntaxError)) throw error;
           }
