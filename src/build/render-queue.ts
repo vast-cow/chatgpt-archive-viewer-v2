@@ -44,7 +44,8 @@ export async function renderInOrder<Context>(
         }
         signal.throwIfAborted();
         const start = performance.now();
-        const result = await renderConversation(job.input.conversation, base, renderers, job.input.resolved);
+        const { conversation, pageId, resolved } = job.input;
+        const result = await renderConversation(conversation, base, renderers, resolved, pageId);
         elapsed += performance.now() - start;
         signal.throwIfAborted();
         await collect(job.context, result, false, sequence++);

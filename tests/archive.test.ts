@@ -22,7 +22,7 @@ import { publicPath } from "../src/templates/pages.ts";
 import { rankSearchResults } from "../src/client/search-results.ts";
 import { checkBrowserSearch } from "./browser-search.ts";
 import { createBuildFixture } from "./build-fixture.ts";
-import { conversationPath, renderConversation } from "../src/build/conversation.ts";
+import { conversationPageId, conversationPath, renderConversation } from "../src/build/conversation.ts";
 import { restoreChatGPT } from "../src/archive/chatgpt.ts";
 import type { Attachments } from "../src/archive/attachments.ts";
 
@@ -266,7 +266,7 @@ test("the fixture conversations build with stable sources, static math and equiv
   assert.ok(conversations.length > pageSize, "The fixture must exercise pagination");
   const base = siteBase();
   const pages = Math.ceil(conversations.length / pageSize);
-  const urls = conversations.map((doc) => publicPath(base, conversationPath(doc)));
+  const urls = conversations.map((doc) => publicPath(base, conversationPath(conversationPageId(doc))));
   const hash = async (filename: string) =>
     createHash("sha256").update(await readFile(join(input, filename))).digest("hex");
   const before = await Promise.all(filenames.map(hash));
@@ -301,8 +301,8 @@ test("the fixture conversations build with stable sources, static math and equiv
     const range = listRange({ chatgpt: conversations.length, codex: 0 }, "all", page)!;
     display.push(...JSON.parse(await readFile(join(listDirectory, hashDirectory, range.file), "utf8")));
   }
-  assert.deepEqual(display.map(({ id, url }) => ({ id, url })), conversations.map(({ id }, index) =>
-    ({ id: "chatgpt/" + id, url: urls[index] })));
+  assert.deepEqual(display.map(({ id, url }) => ({ id, url })), conversations.map((doc, index) =>
+    ({ id: conversationPageId(doc), url: urls[index] })));
   const renderers = await createRenderers(join(workDirectory, "render"), "test");
   const searchDocs = [];
   try {

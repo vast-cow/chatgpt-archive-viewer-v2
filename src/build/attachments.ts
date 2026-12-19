@@ -31,11 +31,9 @@ function imageExtension(bytes: Buffer): string | undefined {
   if (bytes.toString("ascii", 4, 12) === "ftypavif") return "avif";
 }
 
-export function publishAttachments(archive: Archive, directory: string, signal: AbortSignal) {
-  const paths = new Map<string, PublishedAttachment>();
+export function publishAttachments(directory: string, signal: AbortSignal) {
   const published = new Set<string>();
-  async function publish(path: string): Promise<PublishedAttachment> {
-    const located = await archive.locate(path);
+  async function publish(located: string): Promise<PublishedAttachment> {
     const handle = await open(located, "r");
     let ext: string | undefined;
     try {
@@ -60,17 +58,20 @@ export function publishAttachments(archive: Archive, directory: string, signal: 
     }
     return { name: "", file, image: Boolean(ext) };
   }
-  return async ({ name, path }: Attachment): Promise<PublishedAttachment> => {
-    signal.throwIfAborted();
-    if (!path) return { name };
-    let entry = paths.get(path);
-    if (!entry) {
-      entry = await publish(path).catch((error: unknown) => {
-        if (["ENOENT", "ENOTDIR"].includes((error as NodeJS.ErrnoException).code ?? "")) return { name: "" };
-        throw error;
-      });
-      paths.set(path, entry);
-    }
-    return { ...entry, name };
+  return (archive: Archive) => {
+    const paths = new Map<string, PublishedAttachment>();
+    return async ({ name, path }: Attachment): Promise<PublishedAttachment> => {
+      signal.throwIfAborted();
+      if (!path) return { name };
+      let entry = paths.get(path);
+      if (!entry) {
+        entry = await archive.locate(path).then(publish).catch((error: unknown) => {
+          if (["ENOENT", "ENOTDIR"].includes((error as NodeJS.ErrnoException).code ?? "")) return { name: "" };
+          throw error;
+        });
+        paths.set(path, entry);
+      }
+      return { ...entry, name };
+    };
   };
 }

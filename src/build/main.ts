@@ -8,7 +8,7 @@ import { loadAttachments } from "../archive/attachments.ts";
 import { restoreChatGPT } from "../archive/chatgpt.ts";
 import { restoreCodex } from "../archive/codex.ts";
 import type { ListData, ListDocument } from "../archive/list.ts";
-import { openArchive, readRecords } from "../archive/manifest.ts";
+import { openArchives, readRecords } from "../archive/manifest.ts";
 import { writeSearchManifest } from "../search/build.ts";
 import { findBrowsers } from "../search/browsers.ts";
 import { buildRuns, streamShards } from "../search/merge.ts";
@@ -17,7 +17,7 @@ import { searchKinds } from "../search/types.ts";
 import type { SearchDocument } from "../search/types.ts";
 import { layout, notFoundPage, sidebar } from "../templates/pages.ts";
 import { publishAttachments, resolveAttachments } from "./attachments.ts";
-import { conversationPath } from "./conversation.ts";
+import { conversationPageId, conversationPath } from "./conversation.ts";
 import type { RenderedConversation } from "./conversation.ts";
 import { writeConversationLists } from "./list.ts";
 import { mathFontPackage, queueMath } from "./math-cache.ts";
@@ -117,21 +117,27 @@ await runBuildOperation("Build", async (signal) => {
     throw new Error("render.concurrency in site.config.ts must be a positive integer.");
   }
   const renderLimit = Math.min(4, render.concurrency, availableParallelism());
+  const { archives, multiple } = await openArchives(join(root, "archive"), signal);
   const browsers = await findBrowsers(search, signal);
-  signal.throwIfAborted();
-  const archive = await openArchive(join(root, "archive"));
-  const fileGroups = [
-    { files: archive.files("conversations.json"), restore: restoreChatGPT },
-    { files: archive.files("codex.json"), restore: restoreCodex },
+  const sources = [
+    { name: "conversations.json", restore: restoreChatGPT },
+    { name: "codex.json", restore: restoreCodex },
   ];
-  const sizes = new Map<string, number>();
-  for (const { files } of fileGroups) {
-    for (const file of files) {
-      signal.throwIfAborted();
-      sizes.set(file, (await stat(await archive.locate(file))).size);
+  type InputFile = { file: string; size: number; restore: typeof restoreChatGPT };
+  const inputs: { archive: (typeof archives)[number]; files: InputFile[] }[] = [];
+  let totalInput = 0;
+  for (const archive of archives) {
+    const files: InputFile[] = [];
+    for (const { name, restore } of sources) {
+      for (const file of archive.files(name)) {
+        signal.throwIfAborted();
+        const size = (await stat(await archive.locate(file))).size;
+        totalInput += size;
+        files.push({ file, size, restore });
+      }
     }
+    inputs.push({ archive, files });
   }
-  const totalInput = [...sizes.values()].reduce((sum, size) => sum + size, 0);
   signal.throwIfAborted();
   const work = await mkdtemp(join(cache, "build-"));
   let published = false;
@@ -144,10 +150,8 @@ await runBuildOperation("Build", async (signal) => {
     }
     const renderStarted = performance.now();
     console.log(`Rendering conversations with a parallelism limit of ${renderLimit}.`);
-    const attachmentsStarted = performance.now();
-    const attachments = await loadAttachments(archive, signal);
-    let attachmentTime = performance.now() - attachmentsStarted;
-    const copyAttachment = publishAttachments(archive, join(staging, "attachments"), signal);
+    let attachmentTime = 0;
+    const attachmentPublisher = publishAttachments(join(staging, "attachments"), signal);
     const save = (filename: string, contents: string) => {
       signal.throwIfAborted();
       return writeFile(join(staging, filename), contents);
@@ -156,7 +160,7 @@ await runBuildOperation("Build", async (signal) => {
     const cached = render.cache ? await openRenderCache(root, join(renderCache, "conversations"), base, refreshRender, work) : undefined;
     const math = queueMath(root, work, render.cache ? join(renderCache, "math.jsonl") : undefined, refreshRender, signal);
     const display: ListDocument[] = [];
-    const paths = new Set<string>();
+    const occurrences = new Map<string, number>();
     const searchInputs: string[] = [];
     const searchDirectory = work;
     let searchBatch: SearchDocument[] = [];
@@ -192,24 +196,29 @@ await runBuildOperation("Build", async (signal) => {
     type RenderContext = { percent: number; entry?: ReturnType<NonNullable<typeof cached>["entry"]> };
     async function* prepareConversations(): AsyncGenerator<RenderJob<RenderContext>> {
       let completedInput = 0;
-      for (const { files, restore } of fileGroups) {
-        for (const file of files) {
+      for (const { archive, files } of inputs) {
+        const attachmentsStarted = performance.now();
+        const attachments = await loadAttachments(archive, signal);
+        const copyAttachment = attachmentPublisher(archive);
+        attachmentTime += performance.now() - attachmentsStarted;
+        for (const { file, size, restore } of files) {
           signal.throwIfAborted();
           const records = await readRecords(archive, file);
-          const size = sizes.get(file)!;
           for (let index = 0; index < records.length; index++) {
             signal.throwIfAborted();
             const conversation = restore(records[index], attachments);
             records[index] = undefined;
-            const path = conversationPath(conversation);
-            if (paths.has(path)) throw new Error(`Duplicate conversation URL ${path}.`);
-            paths.add(path);
+            const id = conversationPageId(conversation);
+            const occurrence = (occurrences.get(id) ?? 0) + 1;
+            if (!multiple && occurrence > 1) throw new Error(`Duplicate conversation URL ${conversationPath(id)}.`);
+            occurrences.set(id, occurrence);
+            const pageId = occurrence === 1 ? id : `${id}~${occurrence}`;
             const started = performance.now();
             const resolved = await resolveAttachments(conversation, copyAttachment);
             attachmentTime += performance.now() - started;
-            const input = { conversation, resolved };
-            const json = cached ? JSON.stringify(input) : undefined;
-            const entry = json === undefined ? undefined : cached?.entry(conversation, json);
+            const input = { conversation, pageId, resolved };
+            const json = cached && JSON.stringify(input);
+            const entry = json === undefined ? undefined : cached?.entry(pageId, json);
             const hit = await entry?.read();
             const percent = (completedInput + size * ((index + 1) / records.length)) / totalInput * 100;
             const context = { percent, entry };

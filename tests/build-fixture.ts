@@ -61,24 +61,34 @@ export async function createBuildFixture(t: TestContext, includeConversations = 
   }
 
   function writeManifest() {
-    const files = (folder: string) => readdirSync(join(archive, folder)).filter((name) => name.endsWith(".json"))
-      .map((name) => folder + "/" + name);
+    const files = (folder: string) => {
+      const names = readdirSync(join(archive, folder)).filter((name) => name.endsWith(".json"));
+      if (!names.length) {
+        const empty = "empty.json";
+        writeFileSync(join(archive, folder, empty), "[]");
+        names.push(empty);
+      }
+      return names.map((name) => folder + "/" + name);
+    };
     writeFileSync(join(archive, "export_manifest.json"), JSON.stringify({ logical_files: {
       "conversations.json": { files: files("chatgpt") }, "codex.json": { files: files("codex") }, ...extra,
     } }));
   }
+  function buildArchive(args: string[] = [], path = process.env.PATH) {
+    return spawnSync(process.execPath, ["src/build/main.ts", ...args], {
+      cwd: directory, env: { ...process.env, PATH: path }, encoding: "utf8", timeout: 110_000,
+    });
+  }
 
   return {
-    directory, archive, chatgpt, codex, output, cache, work, attachment, writeChat,
+    directory, archive, chatgpt, codex, output, cache, work, attachment, writeChat, buildArchive,
     configure(search: SearchConfig, basePath = "/") {
       return writeFile(join(directory, "site.config.ts"), config +
         `\nObject.assign(search, ${JSON.stringify(search)});\nsite.basePath = ${JSON.stringify(basePath)};\n`);
     },
     build(args: string[] = [], path = process.env.PATH) {
       writeManifest();
-      return spawnSync(process.execPath, ["src/build/main.ts", ...args], {
-        cwd: directory, env: { ...process.env, PATH: path }, encoding: "utf8", timeout: 110_000,
-      });
+      return buildArchive(args, path);
     },
     startBuild(args: string[] = []) {
       writeManifest();

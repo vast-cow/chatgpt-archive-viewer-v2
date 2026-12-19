@@ -11,10 +11,10 @@ const base = new URL(options.base);
 const renderers = await createRenderers(options.cache, options.mermaidVersion, options.refresh, options.work);
 
 async function render({ sequence, input, inputFile }: WorkerJob) {
-  const { conversation, resolved } = JSON.parse(input ?? await readFile(inputFile!, "utf8")) as RenderInput;
+  const { conversation, pageId, resolved } = JSON.parse(input ?? await readFile(inputFile!, "utf8")) as RenderInput;
   if (inputFile) await rm(inputFile);
   const start = performance.now();
-  const result = await renderConversation(conversation, base, renderers, resolved);
+  const result = await renderConversation(conversation, base, renderers, resolved, pageId);
   const elapsed = performance.now() - start;
   const file = await spillResult(options.work, sequence, result);
   const response: WorkerResult = { sequence, elapsed, ...(file ? { file } : { result }) };

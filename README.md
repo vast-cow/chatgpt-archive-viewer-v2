@@ -17,6 +17,14 @@ On Linux, `npm run build` and `npm run clean` require the util-linux `flock` com
 
 The build reads `archive/` without modifying it and copies referenced files into `dist/`. Keep the input, output, and caches private. The viewer displays supported local image files and provides download links for other attachments.
 
+## Archive inputs
+
+For a single export, place its manifest at `archive/export_manifest.json`. To combine exports, extract each into its own immediate child directory, such as `archive/personal/export_manifest.json` and `archive/work/export_manifest.json`. Folder names can include spaces and Japanese characters. A single child export also works. Choose one layout per build. A root export can still contain its own manifest-listed subdirectories, such as `sites/`.
+
+All conversations share the existing browse tabs and search. Every copy gets a page and a search entry, including copies with identical content. For each service and conversation ID, the first copy keeps the usual URL, such as `/chatgpt/example.html`. Later copies get suffixes such as `/chatgpt/example~2.html` and `/chatgpt/example~3.html`. Numbering follows descending folder-name order, using the export's original order within each folder. Adding, removing, or renaming folders can change which copy an existing URL points to.
+
+Attachments are resolved within their own export. The build stores identical attachment content once across all exports.
+
 List pages include up to 50 conversations in the HTML, with pagination links that work without JavaScript. Conversation pages load the first batch for their service when the sidebar is visible. On mobile, open **Conversations** to load it. Use **Load more** to fetch the next batch. Tabs with the same range share a JSON file under `list/<list-data-hash>/`, and the local preview caches these files for one year.
 
 ## Rendering cache

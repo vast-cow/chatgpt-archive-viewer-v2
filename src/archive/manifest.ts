@@ -1,15 +1,53 @@
-import { readFile, realpath } from "node:fs/promises";
-import { isAbsolute, relative, resolve, sep } from "node:path";
+import { lstat, readdir, readFile, realpath } from "node:fs/promises";
+import { isAbsolute, join, relative, resolve, sep } from "node:path";
 
+const manifestName = "export_manifest.json";
 interface LogicalFile { files: string[] }
+
+function validPath(name: unknown): name is string {
+  return typeof name === "string" && Boolean(name) && !/[\\\0]/.test(name) &&
+    !isAbsolute(name) && !name.split("/").some((part) => part === ".." || part === "." || !part);
+}
+
+async function ifPresent<T>(operation: Promise<T>) {
+  try {
+    return await operation;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
+}
+
+export async function openArchives(directory: string, signal: AbortSignal) {
+  const entries = await ifPresent(readdir(directory, { withFileTypes: true }));
+  const names = entries?.filter((entry) => entry.isDirectory()).map(({ name }) => name).sort().reverse() ?? [];
+  if (entries?.some(({ name }) => name === manifestName)) {
+    const archive = await openArchive(directory);
+    for (const name of names) {
+      signal.throwIfAborted();
+      const ownsManifest = archive.internalDirectories.get(name);
+      if (ownsManifest === undefined || (!ownsManifest && await ifPresent(lstat(join(directory, name, manifestName))))) {
+        throw new Error(`Cannot mix a direct archive export with child input directory ${JSON.stringify(name)}.`);
+      }
+    }
+    return { archives: [archive], multiple: false };
+  }
+  if (!names.length) throw new Error(`No archive exports found in ${directory}.`);
+  const archives: Archive[] = [];
+  for (const name of names) {
+    signal.throwIfAborted();
+    try {
+      archives.push(await openArchive(join(directory, name)));
+    } catch (error) {
+      throw new Error(`Could not open archive export ${JSON.stringify(name)}.`, { cause: error });
+    }
+  }
+  return { archives, multiple: true };
+}
 
 export async function openArchive(directory: string) {
   const root = await realpath(directory);
   async function locate(name: string) {
-    if (typeof name !== "string" || !name || /[\\\0]/.test(name) ||
-        isAbsolute(name) || name.split("/").some((part) => part === ".." || part === "." || !part)) {
-      throw new Error("Invalid archive file path.");
-    }
+    if (!validPath(name)) throw new Error("Invalid archive file path.");
     const path = await realpath(resolve(root, name));
     const rel = relative(root, path);
     if (!rel || rel === ".." || rel.startsWith(".." + sep) || isAbsolute(rel)) {
@@ -24,33 +62,36 @@ export async function openArchive(directory: string) {
       throw new Error(`Could not read archive JSON ${name}.`, { cause: error });
     }
   }
-  const manifest = await read("export_manifest.json") as {
+  const manifest = await read(manifestName) as {
     logical_files?: Record<string, LogicalFile>;
   } | null;
   const logical = manifest?.logical_files;
   if (!logical || typeof logical !== "object" || Array.isArray(logical)) {
     throw new Error("Missing logical_files in export_manifest.json.");
   }
-  function files(name: string): string[] {
-    if (!Object.hasOwn(logical!, name)) return [];
-    const paths = logical![name]?.files;
-    if (!Array.isArray(paths) || paths.some((path) => typeof path !== "string") ||
-        new Set(paths).size !== paths.length) {
-      throw new Error(`Invalid manifest entry for ${name}.`);
+  const files = (name: string): string[] => Object.hasOwn(logical, name) ? logical[name].files : [];
+  const assetPaths = new Map<string, string>();
+  // A listed child manifest belongs to this export, like any other listed file.
+  const internalDirectories = new Map<string, boolean>();
+  for (const [key, entry] of Object.entries(logical)) {
+    const paths = entry?.files;
+    if (!Array.isArray(paths) || !paths.every(validPath) || new Set(paths).size !== paths.length) {
+      throw new Error(`Invalid manifest entry for ${key}.`);
     }
-    return paths;
+    for (const path of paths) {
+      const slash = path.indexOf("/");
+      if (slash < 0) continue;
+      const name = path.slice(0, slash);
+      if (!internalDirectories.get(name)) internalDirectories.set(name, path.slice(slash + 1) === manifestName);
+    }
+    if (!/^(?:file[-_]|.*\.(?:dat|png|jpe?g|webp|gif|avif)$)/i.test(key)) continue;
+    if (paths.length === 1) assetPaths.set(key, paths[0]);
+    for (const path of paths) assetPaths.set(path, path);
   }
   if (!files("conversations.json").length && !files("codex.json").length) {
     throw new Error("The export manifest lists no conversation files.");
   }
-  const assetPaths = new Map<string, string>();
-  for (const key of Object.keys(logical)) {
-    if (!/^(?:file[-_]|.*\.(?:dat|png|jpe?g|webp|gif|avif)$)/i.test(key)) continue;
-    const paths = files(key);
-    if (paths.length === 1) assetPaths.set(key, paths[0]);
-    for (const path of paths) assetPaths.set(path, path);
-  }
-  return { locate, read, files, assetPaths };
+  return { locate, read, files, assetPaths, internalDirectories };
 }
 
 export type Archive = Awaited<ReturnType<typeof openArchive>>;

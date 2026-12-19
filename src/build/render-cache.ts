@@ -1,7 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { mkdir, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import type { Conversation } from "../archive/types.ts";
 import type { RenderedConversation } from "./conversation.ts";
 
 const format = 1;
@@ -45,8 +44,7 @@ export async function openRenderCache(root: string, directory: string, base: URL
   const active = new Set<string>();
 
   return {
-    entry(conversation: Conversation, input: string) {
-      const id = `${conversation.source}/${conversation.id}`;
+    entry(id: string, input: string) {
       const name = digest(id) + ".json";
       active.add(name);
       const path = join(directory, name);

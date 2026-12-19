@@ -20,8 +20,12 @@ export interface RenderedConversation {
   warnings: string[];
 }
 
-export function conversationPath({ source, id }: Pick<Conversation, "source" | "id">) {
-  return `/${source}/${pathSegment(id)}.html`;
+export function conversationPageId({ source, id }: Pick<Conversation, "source" | "id">) {
+  return `${source}/${pathSegment(id)}`;
+}
+
+export function conversationPath(pageId: string) {
+  return `/${pageId}.html`;
 }
 
 function preview(value: string) {
@@ -49,8 +53,9 @@ function attachmentItems(items: PublishedAttachment[], base: URL) {
 
 export async function renderConversation(
   conversation: Conversation, base: URL, renderers: Renderers, resolved: PublishedAttachment[][],
+  pageId = conversationPageId(conversation),
 ): Promise<RenderedConversation> {
-  const url = publicPath(base, conversationPath(conversation));
+  const url = publicPath(base, conversationPath(pageId));
   const title = titleText(conversation.title || english.untitled);
   const titleHtml = conversation.title ? title.html : label("untitled");
   const selected = new Set(conversation.selected);
@@ -171,7 +176,7 @@ export async function renderConversation(
   const description = opening ?? "";
   const published = conversation.updated ?? conversation.created ?? lastDate ?? firstDate ?? "";
   const meta: ListDocument = {
-    id: `${conversation.source}/${conversation.id}`, source: conversation.source, title: title.text, description,
+    id: pageId, source: conversation.source, title: title.text, description,
     published, url, messageCount: conversation.selected.length, untitled: !conversation.title || undefined,
   };
   const search: SearchDocument = { id: meta.id, title: meta.title, description, headings: headings.join("\n"),

@@ -6,6 +6,7 @@ import type { RenderedConversation } from "./conversation.ts";
 
 export interface RenderInput {
   conversation: Conversation;
+  pageId: string;
   resolved: PublishedAttachment[][];
 }
 
