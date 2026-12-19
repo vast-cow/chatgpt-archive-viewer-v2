@@ -70,9 +70,8 @@ async function observeSearch(mixed: string): Promise<BrowserObservation> {
     const language = get<HTMLSelectElement>("#ui-language");
     if (mode === "live") {
       const requests = await audit(mode);
-      verify(requests["list/conversations.json"]?.requests === 1 &&
-        !Object.keys(requests).some((file) => file.startsWith("search/")),
-      "The archive sidebar loaded search data before opening search.");
+      verify(!Object.keys(requests).some((file) => /^(search|list)\//.test(file)),
+        "The static archive page requested list or search data before opening search.");
     }
     launch.click();
     await waitFor(() => state() === initial, `${mode} initial ${initial}`);
@@ -332,8 +331,7 @@ const mediaTypes: Record<string, string> = {
 export async function checkBrowserSearch(config: SearchConfig, base: URL, output: string, work: string, mixed: string) {
   const html = (await readFile(join(output, "index.html"), "utf8"))
     .replaceAll(`"${base.pathname}assets/`, '"./assets/')
-    .replace(`"${base.pathname}search/manifest.json"`, '"./search/manifest.json"')
-    .replace(`"${base.pathname}list/conversations.json"`, '"./list/conversations.json"');
+    .replace(`"${base.pathname}search/manifest.json"`, '"./search/manifest.json"');
   const browsers = await findBrowsers(config);
   const published: SearchManifest = JSON.parse(await readFile(join(output, "search/manifest.json"), "utf8"));
   const updatedSearch = join(work, "updated-search");

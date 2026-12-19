@@ -7,13 +7,15 @@ npm ci
 npm run preview
 ```
 
-Open [the local preview](http://127.0.0.1:4173/). The viewer supports Japanese and English interface text, conversation filters, alternate ChatGPT paths, and optional code search. Use a message’s **Permalink** to reopen it, including when it belongs to an alternate path. The full-text index covers the path selected at export time.
+Open [the local preview](http://127.0.0.1:4173/). Use the All, ChatGPT, and Codex tabs to browse conversations. The viewer supports Japanese and English interface text, alternate ChatGPT paths, and optional code search. Use a message’s **Permalink** to reopen it, including when it belongs to an alternate path. The full-text index covers the path selected at export time.
 
-Run `npm run build` to generate `dist/` or `npm run serve` to serve an existing build on `127.0.0.1`. To host `dist/` on a private static server under a subdirectory, set `site.basePath` in `site.config.ts` before building. Set `site.title` there to change the title. Date and model filters use the metadata supplied by the export. Some Codex exports omit these fields.
+Run `npm run build` to generate `dist/` or `npm run serve` to serve an existing build on `127.0.0.1`. To host `dist/` on a private static server under a subdirectory, set `site.basePath` in `site.config.ts` before building. Set `site.title` there to change the title.
 
 Run `npm run check` for type checking, `npm test` for automated verification, or `npm run clean` to remove the build output and caches. Tests use synthetic data and temporary build directories. The browser tests run in every enabled search browser.
 
 The build reads `archive/` without modifying it and copies referenced files into `dist/`. Keep the input, output, and caches private. The viewer displays supported local image files and provides download links for other attachments.
+
+List pages include up to 50 conversations in the HTML, with pagination links that work without JavaScript. Conversation pages load the first batch for their service when the sidebar is visible. On mobile, open **Conversations** to load it. Use **Load more** to fetch the next batch. Tabs with the same range share a JSON file under `list/<list-data-hash>/`, and the local preview caches these files for one year.
 
 ## Search browsers
 
@@ -25,4 +27,4 @@ Set `search.concurrency` to limit simultaneous browsers and `search.timeout` to 
 
 The build combines vocabulary from the enabled browsers and ICU4X, keeping the highest count per word and field. It reuses per-conversation results in `.cache/search/` for unchanged searchable content and segmenter versions. After a successful build it removes entries for deleted or renamed conversations, including entries from disabled browsers. Use `npm run build -- --refresh-search-cache` to regenerate results for all enabled browsers and ICU4X. Setting `search.cache` to `false` bypasses cache reads, writes, and cleanup even with the refresh flag.
 
-The search dialog loads the 20 latest conversations on open. Search uses separate title, text, and code indexes, with results displayed 20 at a time. The conversation list loads 50 entries at a time and uses `list/conversations.json` for filters. Visitors use their browser's own `Intl.Segmenter` when available and load ICU4X on the first search otherwise. Serve `assets/icu/icu_capi.wasm` with `Content-Type: application/wasm`. If full-text search fails temporarily, visitors can continue searching titles and use **Retry** to restore full-text and code search.
+The search dialog loads the 20 latest conversations on open. Search uses separate title, text, and code indexes, with results displayed 20 at a time. Visitors use their browser's own `Intl.Segmenter` when available and load ICU4X on the first search otherwise. Serve `assets/icu/icu_capi.wasm` with `Content-Type: application/wasm`. If full-text search fails temporarily, visitors can continue searching titles and use **Retry** to restore full-text and code search.

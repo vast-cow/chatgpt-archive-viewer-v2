@@ -1,7 +1,8 @@
 import { site } from "../../site.config.ts";
-import type { ListDocument } from "../search/types.ts";
+import { listPath, listSources } from "../archive/list.ts";
+import type { ListDocument, ListSource } from "../archive/list.ts";
 import type { Source } from "../archive/types.ts";
-import { english } from "../client/labels.ts";
+import { english, messageCountLabel } from "../client/labels.ts";
 import type { Label } from "../client/labels.ts";
 import { searchOrderLabels } from "../client/search-results.ts";
 import { escapeHtml as h } from "./html.ts";
@@ -75,15 +76,6 @@ ${searchDialog(base)}
 </body></html>`;
 }
 
-export const pageSize = 50;
-export type ListSource = Source | "all";
-export const listSources: ListSource[] = ["all", "chatgpt", "codex"];
-
-export function listPath(source: ListSource, page = 1) {
-  if (source === "all") return page === 1 ? "/" : `/list/all-${page}.html`;
-  return `/list/${source}-${page}.html`;
-}
-
 export const sourceName = (source: Source) => source === "chatgpt" ? "ChatGPT" : "Codex";
 
 export function date(iso: string | undefined, detailed = false) {
@@ -95,7 +87,7 @@ function listEntry(document: ListDocument) {
     <strong${document.untitled ? ' data-i18n="untitled"' : ""}>${h(document.title)}</strong>
     <span class="conversation-preview">${document.description ? h(document.description) : label("noOpening")}</span>
     <span class="conversation-meta">${sourceName(document.source)} <span>·</span>
-      <span data-count="${document.messageCount}">${h(english[document.messageCount === 1 ? "oneMessage" : "messages"].replace("{count}", String(document.messageCount)))}</span>
+      <span data-count="${document.messageCount}">${h(messageCountLabel(document.messageCount, (key) => english[key]))}</span>
       <span>·</span> ${document.published ? date(document.published) : label("dateUnavailable")}</span></a></li>`;
 }
 
@@ -111,34 +103,18 @@ export function sidebar(base: URL, options: {
     ${page > 1 ? `<a rel="prev" href="${href(source, page - 1)}">${label("previousPage")}</a>` : "<span></span>"}
     <span class="page-count">${page} / ${pages}</span>
     ${page < pages ? `<a rel="next" href="${href(source, page + 1)}">${label("nextPage")}</a>` : "<span></span>"}</nav>` : "";
-  const filter = (id: string, name: Label, first: Label) => `<label>${label(name)}
-    <select id="${id}"><option value="" data-i18n="${first}">${english[first]}</option></select></label>`;
   return `<aside id="archive-sidebar" class="${entries ? "list-page" : "detail-sidebar"}"
-    data-list="${h(publicPath(base, "/list/conversations.json"))}" data-source="${source}" data-page="${page}" data-current="${h(current)}">
+    data-source="${source}" data-page="${page}" data-current="${h(current)}">
     <nav class="source-tabs" aria-label="Conversations" data-i18n-aria="browse">${tabs}</nav>
-    <details class="archive-filters js-only"><summary data-i18n="filters">${english.filters}</summary>
-      <div class="filter-grid">
-        ${filter("filter-year", "yearFilter", "allYears")}
-        ${filter("filter-month", "monthFilter", "allMonths")}
-        ${filter("filter-model", "modelFilter", "allModels")}
-        <label>${label("archiveFilter")} <select id="filter-archive">
-          <option value="" data-i18n="allArchiveStates">${english.allArchiveStates}</option>
-          <option value="active" data-i18n="active">${english.active}</option>
-          <option value="archived" data-i18n="archived">${english.archived}</option>
-        </select></label>
-        <label class="star-filter"><input type="checkbox" id="filter-star"> ${label("onlyStarred")}</label>
-      </div></details>
     <p id="list-status" role="status"${empty ? ' data-i18n="emptyList"' : " hidden"}>${empty ? english.emptyList : ""}</p>
     <ol id="conversation-list" class="conversation-list">${entries?.map(listEntry).join("") ?? ""}</ol>
     <button type="button" id="load-more" class="js-only load-more" data-i18n="loadMore" hidden>${english.loadMore}</button>
     ${pagination}
-    ${entries ? "" : `<a class="static-list-link" href="${href("all")}">${label("returnHome")}</a>`}
+    ${entries ? "" : `<a class="static-list-link" href="${href(source)}">${label("returnHome")}</a>`}
   </aside>`;
 }
 
-export function archiveListPage(base: URL, documents: ListDocument[], source: ListSource, page: number) {
-  const pages = Math.max(1, Math.ceil(documents.length / pageSize));
-  const entries = documents.slice((page - 1) * pageSize, page * pageSize);
+export function archiveListPage(base: URL, entries: ListDocument[], source: ListSource, page: number, pages: number) {
   return layout(base, site.title, sidebar(base, { source, page, pages, entries }), `<div class="archive-empty">
     <h1 data-i18n="browse">${english.browse}</h1>
     <p data-i18n="${entries.length ? "openConversation" : "emptyList"}">${english[entries.length ? "openConversation" : "emptyList"]}</p></div>`);

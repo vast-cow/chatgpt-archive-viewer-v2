@@ -12,8 +12,10 @@ import { combineSegmentations, createUnsplitIndex, splitIndex } from "../src/sea
 import { collectPostings, collectShardPostings, intersectPostings, restoreIndex } from "../src/search/engine.ts";
 import { collectSegmentations } from "../src/search/segmentation.ts";
 import { searchKinds } from "../src/search/types.ts";
-import type { ConversationDetails, ListDocument, SearchManifest, SegmentedDocument } from "../src/search/types.ts";
-import { listPath, pageSize, publicPath } from "../src/templates/pages.ts";
+import type { ConversationDetails, SearchManifest, SegmentedDocument } from "../src/search/types.ts";
+import { listPath, listRange, pageSize } from "../src/archive/list.ts";
+import type { ListDocument } from "../src/archive/list.ts";
+import { publicPath } from "../src/templates/pages.ts";
 import { rankSearchResults } from "../src/client/search-results.ts";
 import { checkBrowserSearch } from "./browser-search.ts";
 import { createBuildFixture } from "./build-fixture.ts";
@@ -273,7 +275,14 @@ test("the fixture conversations build with stable sources, static math and equiv
   assert.ok(!files.includes("feed.xml") && !files.includes("sitemap.xml"));
 
   const manifest: SearchManifest = JSON.parse(await readFile(join(output, "search/manifest.json"), "utf8"));
-  const display: ListDocument[] = JSON.parse(await readFile(join(output, "list", "conversations.json"), "utf8"));
+  const listDirectory = join(output, "list");
+  const hashDirectory = (await readdir(listDirectory)).find((file) => /^[a-f0-9]{16}$/.test(file));
+  assert.ok(hashDirectory);
+  const display: ListDocument[] = [];
+  for (let page = 1; page <= pages; page++) {
+    const range = listRange({ chatgpt: conversations.length, codex: 0 }, "all", page)!;
+    display.push(...JSON.parse(await readFile(join(listDirectory, hashDirectory, range.file), "utf8")));
+  }
   assert.deepEqual(display.map(({ id, url }) => ({ id, url })), conversations.map(({ id }, index) =>
     ({ id: "chatgpt/" + id, url: urls[index] })));
   const renderers = await createRenderers(join(workDirectory, "render"), "test");

@@ -1,10 +1,11 @@
 import { site } from "../../site.config.ts";
+import type { ListDocument } from "../archive/list.ts";
 import { pathSegment } from "../archive/types.ts";
 import type { Attachment, CodeExcerpt, Conversation, Message, PullRequest } from "../archive/types.ts";
 import { english } from "../client/labels.ts";
 import { parseMarkdown, renderMarkdown, titleText } from "../markdown/markdown.ts";
 import type { Renderers } from "../markdown/renderers.ts";
-import type { ListDocument, SearchDocument } from "../search/types.ts";
+import type { SearchDocument } from "../search/types.ts";
 import { escapeHtml as h } from "../templates/html.ts";
 import { date, label, layout, publicPath, sidebar, sourceName } from "../templates/pages.ts";
 import type { PublishedAttachment } from "./attachments.ts";
@@ -65,7 +66,6 @@ export async function renderConversation(
   const body: string[] = [], headings: string[] = [], code: string[] = [];
   const fragments: string[] = [];
   const firstQuestions: { id: string; text: string; hidden: boolean }[] = [];
-  const models = new Set<string>();
   let opening: string | undefined;
   let hasMath = false;
   let firstDate: string | undefined;
@@ -116,7 +116,6 @@ export async function renderConversation(
       if (inSearch && opening === undefined) opening = text;
     }
     if (inSearch) {
-      if (message.model) models.add(message.model);
       if (message.date) {
         firstDate ??= message.date;
         lastDate = message.date;
@@ -166,8 +165,7 @@ export async function renderConversation(
   const published = conversation.updated ?? conversation.created ?? lastDate ?? firstDate ?? "";
   const meta: ListDocument = {
     id: `${conversation.source}/${conversation.id}`, source: conversation.source, title: title.text, description,
-    published, url, messageCount: conversation.selected.length, models: [...models],
-    archived: conversation.archived, starred: conversation.starred, untitled: !conversation.title || undefined,
+    published, url, messageCount: conversation.selected.length, untitled: !conversation.title || undefined,
   };
   const search: SearchDocument = { id: meta.id, title: meta.title, description, headings: headings.join("\n"),
     body: body.join("\n"), code: code.join("\n") };

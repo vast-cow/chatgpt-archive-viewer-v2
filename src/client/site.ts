@@ -1,6 +1,6 @@
 import { setupSidebar } from "./sidebar.ts";
 import { setupBranches } from "./branches.ts";
-import { english, japanese } from "./labels.ts";
+import { english, japanese, messageCountLabel } from "./labels.ts";
 import type { Label } from "./labels.ts";
 
 const languageKey = "blog-interface-language";
@@ -24,6 +24,9 @@ function setLanguage(value: string) {
   document.documentElement.lang = value;
   for (const element of document.querySelectorAll<HTMLElement>("[data-i18n]")) {
     element.textContent = translate(element.dataset.i18n as Label);
+  }
+  for (const element of document.querySelectorAll<HTMLElement>("#conversation-list [data-count]")) {
+    element.textContent = messageCountLabel(Number(element.dataset.count), translate);
   }
   for (const element of document.querySelectorAll<HTMLElement>("[data-i18n-aria]")) {
     const text = translate(element.dataset.i18nAria as Label);
@@ -143,4 +146,4 @@ theme.addEventListener("change", () => {
 
 document.documentElement.classList.add("js");
 setupBranches();
-void setupSidebar(translate);
+setupSidebar(translate);

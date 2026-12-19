@@ -8,7 +8,7 @@ import { search } from "../site.config.ts";
 import { findBrowsers, withBrowser } from "../src/search/browsers.ts";
 import { chatRecord, createBuildFixture } from "./build-fixture.ts";
 
-async function exerciseArchive() {
+async function exerciseArchive(base: string) {
   function check(condition: unknown, description: string) {
     if (!condition) throw new Error(description);
   }
@@ -70,48 +70,107 @@ async function exerciseArchive() {
   const sidebar = get<HTMLElement>("#archive-sidebar");
   const toggle = get<HTMLButtonElement>("#sidebar-toggle");
   const count = () => doc.querySelectorAll("#conversation-list li").length;
-  await waitFor(() => count() === 50, "First 50 conversations did not load");
-  check(frame.contentWindow!.getComputedStyle(sidebar).display === "none", "Mobile sidebar did not start collapsed");
+  const all = get<HTMLAnchorElement>('a[data-source="all"]');
+  const chatgpt = get<HTMLAnchorElement>('a[data-source="chatgpt"]');
+  const codexTab = get<HTMLAnchorElement>('a[data-source="codex"]');
+  const more = get<HTMLButtonElement>("#load-more");
+  const status = get("#list-status");
+  const audit = async (): Promise<Record<string, number>> => (await fetch("/audit")).json();
+  const urls = () => [...doc.querySelectorAll<HTMLAnchorElement>("#conversation-list a")].map((link) => link.pathname);
+  const includesCodex = () => urls().includes(base + "codex/task.html");
+  check(count() === 0 && frame.contentWindow!.getComputedStyle(sidebar).display === "none",
+    "Mobile sidebar did not start collapsed and empty");
+  check(Object.keys(await audit()).length === 0, "Home or closed mobile sidebar requested list JSON");
   toggle.click();
-  check(frame.contentWindow!.getComputedStyle(sidebar).display !== "none", "Mobile sidebar did not open");
-  get<HTMLButtonElement>("#load-more").click();
-  check(count() === 53, "Load more lost conversations");
-  get<HTMLAnchorElement>('a[data-source="codex"]').click();
-  check(count() === 1, "Codex source filter failed");
-  get<HTMLAnchorElement>('a[data-source="chatgpt"]').click();
-  const star = get<HTMLInputElement>("#filter-star");
-  star.checked = true;
-  star.dispatchEvent(event("change"));
-  check(count() === 1, "Star filter failed");
-  const year = get<HTMLSelectElement>("#filter-year");
-  year.value = "2023";
-  year.dispatchEvent(event("change"));
-  check(count() === 0, "Year filter was not combined with star");
-  year.value = "2026";
-  year.dispatchEvent(event("change"));
-  const month = get<HTMLSelectElement>("#filter-month");
-  month.value = "02";
-  month.dispatchEvent(event("change"));
-  check(count() === 0, "Month filter failed");
-  month.value = "01";
-  month.dispatchEvent(event("change"));
-  const model = get<HTMLSelectElement>("#filter-model");
-  model.value = "fixture-model";
-  model.dispatchEvent(event("change"));
-  const archived = get<HTMLSelectElement>("#filter-archive");
-  archived.value = "archived";
-  archived.dispatchEvent(event("change"));
-  check(count() === 1, "Model and archive filters failed");
+  await waitFor(() => count() === 50, "Opening the mobile sidebar did not load the first 50 conversations");
+  check((await audit())["1-50"] === 1, "Opening the sidebar requested an unexpected first batch");
+  toggle.click();
+  toggle.click();
+  language.value = "en";
+  language.dispatchEvent(event("change"));
+  check(get("#conversation-list [data-count]").textContent === "2 messages", "English list count did not update");
+  language.value = "ja";
+  language.dispatchEvent(event("change"));
+  check(get("#conversation-list [data-count]").textContent === "2 件のメッセージ" &&
+    (await audit())["1-50"] === 1, "Language switching or reopening the sidebar reloaded the list");
+
+  more.click();
+  more.click();
+  await waitFor(() => status.dataset.i18n === "listUnavailable", "Failed batch did not offer a retry");
+  check(count() === 50 && more.dataset.i18n === "retry" && (await audit())["51-53"] === 1 &&
+    get<HTMLAnchorElement>(".static-list-link").pathname === base + "list/chatgpt-2.html",
+    "Failed batch lost entries, duplicated a request, or linked to the wrong static fallback");
+  more.click();
+  await waitFor(() => count() === 53, "Retry did not append the remaining ChatGPT conversations");
+  check((await audit())["51-53"] === 2 && new Set(urls()).size === 53 && more.hidden,
+    "Retry duplicated entries or left more available");
+
+  codexTab.click();
+  const deadline = Date.now() + 8000;
+  while (!(await audit())["54-54"]) {
+    check(Date.now() < deadline, "Codex request did not start");
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  all.click();
+  await waitFor(() => count() === 50, "All did not reset to the first batch");
+  await fetch("/release-codex");
+  await waitFor(() => frame.contentWindow!.performance.getEntriesByType("resource").some(({ name }) =>
+    name.endsWith("/54-54.json")), "Delayed Codex response did not finish");
+  check(count() === 50 && !includesCodex() && all.getAttribute("aria-current") === "page",
+    "A stale Codex response replaced the selected All tab");
+  more.click();
+  await waitFor(() => count() === 54, "All did not append the batch across the service boundary");
+  check(includesCodex() && new Set(urls()).size === 54, "All lost or duplicated conversations at the boundary");
+  codexTab.click();
+  await waitFor(() => count() === 1 && includesCodex(), "Codex did not display its cached first page");
+  chatgpt.click();
+  await waitFor(() => count() === 50 && !includesCodex(), "ChatGPT did not restore the shared first page");
+  check(JSON.stringify(await audit()) === JSON.stringify({ "1-50": 1, "51-53": 2, "54-54": 1, "51-54": 1 }),
+    "Tab changes transferred a shared or cached batch again");
 
   const staticFrame = document.querySelector<HTMLIFrameElement>("#static")!;
   check(staticFrame.contentDocument!.querySelectorAll("#conversation-list li").length === 50 &&
-    staticFrame.contentDocument!.querySelector('[rel="next"]')?.getAttribute("href") === "/list/all-2.html",
+    staticFrame.contentDocument!.querySelector('[rel="next"]')?.getAttribute("href") === base + "list/all-2.html",
     "Pagination failed with JavaScript disabled");
-  const codex = document.querySelector<HTMLIFrameElement>("#codex")!.contentDocument!;
+  const navigate = (target: HTMLIFrameElement, action: () => void) => {
+    const loaded = new Promise<void>((resolve) => target.addEventListener("load", () => resolve(), { once: true }));
+    action();
+    return loaded;
+  };
+  await navigate(staticFrame, () => staticFrame.contentDocument!.querySelector<HTMLAnchorElement>('[rel="next"]')!.click());
+  check(staticFrame.contentDocument!.querySelectorAll("#conversation-list li").length === 4,
+    "The next static page did not open with JavaScript disabled");
+  const home = document.querySelector<HTMLIFrameElement>("#home")!;
+  const homeList = () => home.contentDocument!.querySelectorAll("#conversation-list li");
+  check(homeList().length === 50, "Home did not display the list from HTML");
+  await navigate(home, () => home.contentDocument!.querySelector<HTMLAnchorElement>('a[data-source="chatgpt"]')!.click());
+  check(homeList().length === 50 && (await audit())["1-50"] === 1, "Static tab navigation fetched list JSON");
+  home.contentDocument!.querySelector<HTMLButtonElement>("#load-more")!.click();
+  await waitFor(() => homeList().length === 53, "Load more did not append to the static list");
+  check((await audit())["51-53"] === 3 && homeList()[0].querySelector("a")?.pathname === base + "chatgpt/branch.html",
+    "Load more replaced the static list or requested the wrong batch");
+
+  const desktop = document.createElement("iframe");
+  desktop.width = "1100";
+  const beforeDesktop = await audit();
+  await navigate(desktop, () => {
+    desktop.src = base + "chatgpt/branch.html";
+    document.body.append(desktop);
+  });
+  await waitFor(() => desktop.contentDocument!.querySelectorAll("#conversation-list li").length === 50,
+    "Desktop did not load an initial batch");
+  check(JSON.stringify(await audit()) === JSON.stringify({ ...beforeDesktop, "1-50": 2 }),
+    "Desktop requested more than one initial batch");
+  const codexFrame = document.querySelector<HTMLIFrameElement>("#codex")!;
+  const codex = codexFrame.contentDocument!;
   check(Boolean(codex.querySelector(".turn-completed")) && Boolean(codex.querySelector(".turn-interrupted")) &&
     Boolean(codex.querySelector(".turn-failed")) && Boolean(codex.querySelector(".excerpt code")) &&
     Boolean(codex.querySelector("[data-i18n=diffUnavailable]")) &&
     Boolean(codex.querySelector("[data-i18n=imageUnavailable]")), "Codex status, excerpt, or missing assets failed");
+  check(!codex.querySelector("#conversation-list li"), "Closed mobile Codex sidebar loaded a batch");
+  codexFrame.width = "1100";
+  await waitFor(() => codex.querySelectorAll("#conversation-list li").length === 1, "Widening the viewport did not load Codex");
+  check((await audit())["54-54"] === 2, "Widening the viewport did not request the service's first batch");
 
   const searchOpen = get<HTMLButtonElement>("#search-open");
   searchOpen.click();
@@ -124,7 +183,8 @@ async function exerciseArchive() {
     query.dispatchEvent(event("input"));
     await waitFor(() => state() === "complete", `Search did not complete for ${value}`);
     const urls = [...doc.querySelectorAll("#search-results a")].map((link) => link.getAttribute("href"));
-    check(JSON.stringify(urls) === JSON.stringify(expected), `Unexpected results for ${value}: ${urls}`);
+    check(JSON.stringify(urls) === JSON.stringify(expected.map((url) => base + url.slice(1))),
+      `Unexpected results for ${value}: ${urls}`);
   }
   await waitFor(() => state() === "recent", "Search UI did not load");
   await searchFor("日本語 responseword", false, ["/chatgpt/branch.html"]);
@@ -160,6 +220,8 @@ const media: Record<string, string> = {
 
 test("archive browsing and search work in each configured browser", { timeout: 120_000 }, async (t) => {
   const fixture = await createBuildFixture(t);
+  const base = "/private/archive/";
+  await fixture.configure(search, base);
   const record = chatRecord("branch", "Fixture conversation", "日本語の質問", [
     "responseword citeturn0search0", "", "## Heading", "", "Inline \\(x^2\\)", "",
     "| A | B |", "| --- | --- |", "| 1 | 2 |", "", "~~~js", "const snippetToken = 1;", "~~~", "",
@@ -217,6 +279,11 @@ test("archive browsing and search work in each configured browser", { timeout: 1
   ]);
   const built = fixture.build();
   assert.equal(built.status, 0, built.stdout + built.stderr);
+  const hash = (await readdir(join(fixture.output, "list"))).find((file) => /^[a-f\d]{16}$/.test(file));
+  assert.ok(hash);
+  const siteJs = await readFile(join(fixture.output, "assets/site.js"), "utf8");
+  assert.match(siteJs, /chatgpt:53,codex:1/);
+  assert.ok(siteJs.includes(hash));
   const published = await readFile(join(fixture.output, "search/manifest.json"), "utf8");
   await writeFile(join(fixture.chatgpt, "broken.json"), "{");
   const broken = fixture.build();
@@ -230,6 +297,9 @@ test("archive browsing and search work in each configured browser", { timeout: 1
   assert.match(chatHtml, /href="#message-assistant-reference-1"/);
   assert.match(chatHtml, /href="https:\/\/example.org\/"/);
   assert.match(chatHtml, /missing\.csv.*data-i18n="fileUnavailable"/);
+  assert.match(chatHtml, /data-i18n="archived"/);
+  assert.match(chatHtml, /data-i18n="starred"/);
+  assert.match(chatHtml, /class="message-model">fixture-model</);
   const ids = [...chatHtml.matchAll(/\sid="([^"]+)"/g)].map((match) => match[1]);
   assert.equal(new Set(ids).size, ids.length);
   const codexHtml = await readFile(join(fixture.output, "codex/task.html"), "utf8");
@@ -241,31 +311,54 @@ test("archive browsing and search work in each configured browser", { timeout: 1
     let resolve!: () => void;
     let reject!: (error: Error) => void;
     const promise = new Promise<void>((done, fail) => { resolve = done; reject = fail; });
+    const requests: Record<string, number> = {};
+    let releaseCodex!: () => void;
+    const codexReady = new Promise<void>((done) => { releaseCodex = done; });
     const server = createServer(async (request, response) => {
       const url = request.url ?? "/";
       if (url === "/") {
         response.writeHead(200, { "Content-Type": "text/html" }).end(`<!doctype html><meta charset="utf-8">
-          <iframe id="conversation" src="/chatgpt/branch.html" width="420" height="720"></iframe>
-          <iframe id="static" sandbox="allow-same-origin" src="/index.html"></iframe>
-          <iframe id="codex" src="/codex/task.html"></iframe><script src="/test.js"></script>`);
+          <iframe id="conversation" src="${base}chatgpt/branch.html" width="420" height="720"></iframe>
+          <iframe id="static" sandbox="allow-same-origin" src="${base}"></iframe>
+          <iframe id="home" src="${base}" width="1100"></iframe>
+          <iframe id="codex" src="${base}codex/task.html"></iframe><script src="/test.js"></script>`);
       } else if (url === "/test.js") {
         response.writeHead(200, { "Content-Type": "text/javascript; charset=utf-8" }).end(`addEventListener("load", async () => {
-          try { await (${exerciseArchive})(); await fetch("/result", { method: "POST", body: "ok" }); }
+          try { await (${exerciseArchive})(${JSON.stringify(base)}); await fetch("/result", { method: "POST", body: "ok" }); }
           catch (error) { await fetch("/result", { method: "POST", body: String(error) }); }
         });`);
+      } else if (url === "/audit") {
+        response.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" }).end(JSON.stringify(requests));
+      } else if (url === "/release-codex") {
+        releaseCodex();
+        response.writeHead(204).end();
       } else if (url === "/result") {
         let result = "";
         for await (const chunk of request) result += chunk.toString();
         response.writeHead(204).end();
         if (result === "ok") resolve();
         else reject(new Error(result));
-      } else {
+      } else if (url.startsWith(base)) {
+        const file = url.slice(base.length) || "index.html";
+        const range = /^list\/[a-f\d]{16}\/(\d+-\d+)\.json$/.exec(file)?.[1];
+        if (range) {
+          requests[range] = (requests[range] ?? 0) + 1;
+          if (range === "51-53" && requests[range] === 1) {
+            response.writeHead(503, { "Cache-Control": "no-store" }).end();
+            return;
+          }
+          if (range === "54-54") await codexReady;
+        }
         try {
-          const content = await readFile(join(fixture.output, url));
-          response.writeHead(200, { "Content-Type": media[extname(url)] ?? "application/octet-stream" }).end(content);
+          const content = await readFile(join(fixture.output, file));
+          response.writeHead(200, {
+            "Content-Type": media[extname(file)] ?? "application/octet-stream", "Cache-Control": "no-store",
+          }).end(content);
         } catch {
           response.writeHead(404).end();
         }
+      } else {
+        response.writeHead(404).end();
       }
     });
     try {

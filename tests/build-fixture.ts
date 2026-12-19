@@ -61,8 +61,9 @@ export async function createBuildFixture(t: TestContext, includeConversations = 
 
   return {
     directory, archive, chatgpt, codex, output, cache, work, attachment, writeChat,
-    configure(search: SearchConfig) {
-      return writeFile(join(directory, "site.config.ts"), config + `\nObject.assign(search, ${JSON.stringify(search)});\n`);
+    configure(search: SearchConfig, basePath = "/") {
+      return writeFile(join(directory, "site.config.ts"), config +
+        `\nObject.assign(search, ${JSON.stringify(search)});\nsite.basePath = ${JSON.stringify(basePath)};\n`);
     },
     build(args: string[] = [], path = process.env.PATH) {
       const files = (folder: string) => readdirSync(join(archive, folder)).filter((name) => name.endsWith(".json"))

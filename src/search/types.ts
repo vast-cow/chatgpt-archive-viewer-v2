@@ -1,5 +1,3 @@
-import type { Source } from "../archive/types.ts";
-
 export interface SearchDocument {
   id: string;
   title: string;
@@ -28,15 +26,6 @@ export interface ConversationDetails {
 export interface DisplayDocument extends ConversationDetails {
   id: string;
   published: string;
-}
-
-export interface ListDocument extends DisplayDocument {
-  source: Source;
-  messageCount: number;
-  models: string[];
-  archived: boolean;
-  starred: boolean;
-  untitled?: boolean;
 }
 
 export const searchManifestVersion = 2;

@@ -78,8 +78,8 @@ async function respond(request: IncomingMessage, response: ServerResponse) {
   const font = extension === ".woff2";
   response.setHeader("Content-Type", mediaTypes[extension] ?? "application/octet-stream");
   response.setHeader("Vary", "Accept-Encoding");
-  response.setHeader("Cache-Control", /^search\/(?:recent|title|text|code|details)-[a-f0-9]{16}\.json$/.test(file!)
-    ? "public, max-age=31536000, immutable" : font ? "public, max-age=86400" : "no-cache");
+  const immutable = /^(?:search\/(?:recent|title|text|code|details)-[a-f0-9]{16}|list\/[a-f0-9]{16}\/[1-9]\d*-[1-9]\d*)\.json$/.test(file!);
+  response.setHeader("Cache-Control", immutable ? "public, max-age=31536000, immutable" : font ? "public, max-age=86400" : "no-cache");
   if (!font && contents.byteLength > 512 && /(?:^|,\s*)gzip(?:\s*;\s*q=(?!0(?:\.0*)?(?:\s*,|$))[\d.]+)?(?:\s*,|$)/i.test(request.headers["accept-encoding"] ?? "")) {
     contents = await compress(contents);
     response.setHeader("Content-Encoding", "gzip");

@@ -7,6 +7,7 @@ import { search, siteBase } from "../../site.config.ts";
 import { loadAttachments } from "../archive/attachments.ts";
 import { restoreChatGPT } from "../archive/chatgpt.ts";
 import { restoreCodex } from "../archive/codex.ts";
+import type { ListData, ListDocument } from "../archive/list.ts";
 import { openArchive, readRecords } from "../archive/manifest.ts";
 import { createRenderers } from "../markdown/renderers.ts";
 import { writeSearchManifest } from "../search/build.ts";
@@ -14,10 +15,11 @@ import { findBrowsers } from "../search/browsers.ts";
 import { buildRuns, streamShards } from "../search/merge.ts";
 import { cleanSearchCache, segmentBatches } from "../search/segmentation.ts";
 import { searchKinds } from "../search/types.ts";
-import type { ListDocument, SearchDocument } from "../search/types.ts";
-import { archiveListPage, listPath, listSources, notFoundPage, pageSize } from "../templates/pages.ts";
+import type { SearchDocument } from "../search/types.ts";
+import { notFoundPage } from "../templates/pages.ts";
 import { publishAttachments } from "./attachments.ts";
 import { conversationPath, renderConversation } from "./conversation.ts";
+import { writeConversationLists } from "./list.ts";
 
 const root = fileURLToPath(new URL("../../", import.meta.url));
 const output = join(root, "dist");
@@ -25,7 +27,7 @@ const cache = join(root, ".cache");
 const searchCache = join(cache, "search");
 const base = siteBase();
 
-async function writeAssets(directory: string) {
+async function writeAssets(directory: string, listData: ListData) {
   const assets = join(directory, "assets");
   const icu = join(assets, "icu");
   const icuSource = fileURLToPath(new URL("../", import.meta.resolve("icu")));
@@ -36,6 +38,11 @@ async function writeAssets(directory: string) {
     build({
       absWorkingDir: root, entryPoints: { site: "src/client/site.ts", "search-worker": "src/client/search-worker.ts" },
       bundle: true, format: "esm", platform: "browser", target,
+      define: {
+        __ARCHIVE_CHATGPT_COUNT__: String(listData.counts.chatgpt),
+        __ARCHIVE_CODEX_COUNT__: String(listData.counts.codex),
+        __ARCHIVE_LIST_HASH__: JSON.stringify(listData.hash),
+      },
       outdir: assets, splitting: true, minify: true, logLevel: "warning", chunkNames: "[name]-[hash]",
     }),
     // Keep ICU4X in its own entry so failed module loads can be retried independently.
@@ -117,8 +124,7 @@ try {
   work = await mkdtemp(join(cache, "build-"));
   const staging = join(work, "site");
   await mkdir(staging);
-  for (const directory of ["chatgpt", "codex", "attachments", "list"]) await mkdir(join(staging, directory));
-  await writeAssets(staging);
+  for (const directory of ["chatgpt", "codex", "attachments", "assets"]) await mkdir(join(staging, directory));
   const attachments = await loadAttachments(archive);
   const copyAttachment = publishAttachments(archive, join(staging, "attachments"));
   const save = (filename: string, contents: string) => writeFile(join(staging, filename), contents);
@@ -187,17 +193,9 @@ try {
     .sort((a, b) => b.published.localeCompare(a.published));
   const codex = display.filter((doc) => doc.source === "codex");
   const ordered = [...chatgpt, ...codex];
-  await save("list/conversations.json", JSON.stringify(ordered));
-  const bySource = { all: ordered, chatgpt, codex };
-  let pages = 0;
-  for (const source of listSources) {
-    const entries = bySource[source];
-    for (let page = 1; page <= Math.max(1, Math.ceil(entries.length / pageSize)); page++) {
-      const filename = listPath(source, page).slice(1) || "index.html";
-      await save(filename, archiveListPage(base, entries, source, page));
-      pages++;
-    }
-  }
+  const { data: listData, pages } = await writeConversationLists(staging, base, ordered,
+    { chatgpt: chatgpt.length, codex: codex.length });
+  await writeAssets(staging, listData);
   await save("404.html", notFoundPage(base));
 
   const segmentFiles: string[][] = searchInputs.map(() => []);
