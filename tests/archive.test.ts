@@ -1,54 +1,34 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { appendFile, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { appendFile, mkdtemp, readFile, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { gzipSync } from "node:zlib";
 import { search, siteBase } from "../site.config.ts";
-import { articleFilename, articleUrl, assertUniqueOutputs, listFilename, loadPosts, pageSize, parsePost } from "../src/build/posts.ts";
-import type { Post } from "../src/build/posts.ts";
-import { parseArticle, renderArticle, walk } from "../src/markdown/markdown.ts";
+import { parseMarkdown, renderMarkdown, titleText, walk } from "../src/markdown/markdown.ts";
 import { createRenderers } from "../src/markdown/renderers.ts";
 import { combineSegmentations, createUnsplitIndex, splitIndex } from "../src/search/build.ts";
 import { restoreIndex, searchIndexes, searchShards } from "../src/search/engine.ts";
 import { collectSegmentations } from "../src/search/segmentation.ts";
 import type { DisplayDocument, SearchManifest, SegmentedDocument } from "../src/search/types.ts";
-import { articlePage, publicPath } from "../src/templates/pages.ts";
+import { listPath, pageSize, publicPath } from "../src/templates/pages.ts";
 import { findTitleMatches, orderSearchResults } from "../src/client/search-results.ts";
 import { checkBrowserSearch } from "./browser-search.ts";
 import { createBuildFixture } from "./build-fixture.ts";
+import { conversationPath, renderConversation } from "../src/build/conversation.ts";
+import { restoreChatGPT } from "../src/archive/chatgpt.ts";
+import type { Attachments } from "../src/archive/attachments.ts";
 
 function searchDocument(id: string, fields: Partial<SegmentedDocument>): SegmentedDocument {
   return { id, title: [], headings: [], description: [], body: [], code: [], ...fields };
 }
 
-function sample(body = "", filename = "sample.md", date = "2026-04-13T12:15:00", extra = ""): Post {
-  return parsePost(filename, [
-    "---", 'title: "Using `date`"', "description: A description", "pubDatetime: " + date,
-    ...(extra ? [extra] : []), "---", body,
-  ].join("\n"));
-}
-
-test("front matter is validated and filenames are kept verbatim", () => {
-  const post = sample("text\r\n", "A #+` 日本語-en.md", "2026-04-13T12:15:00", "updatedDate: 2026-04-14T03:30:00+00:00");
-  assert.equal(post.body, "text\r\n");
-  assert.equal(post.published.toISOString(), "2026-04-13T03:15:00.000Z");
-  assert.equal(post.updated?.toISOString(), "2026-04-14T03:30:00.000Z");
-  assert.equal(articleFilename(post.id), "A #+` 日本語-en.html");
-  assert.equal(decodeURIComponent(articleUrl(post.id)), "/A #+` 日本語-en.html");
-  assert.match(articleUrl(post.id), /%20%23%2B%60/);
-  for (const filename of ["20261219-example-ja.md", "20261219-example-en.md", "20261219-example.md", "Any-article-name.md"]) {
-    assert.equal(sample("", filename).filename, filename);
-    assert.equal(articleFilename(sample("", filename).id), filename.replace(/\.md$/, ".html"));
-  }
-  assert.throws(() => sample("", "sample.md", "2026-02-31T12:00:00Z"), /Invalid pubDatetime/);
-  assert.throws(() => assertUniqueOutputs([post, post]), /Output collision/);
-  assert.throws(() => assertUniqueOutputs([{ ...post, id: "index" }]), /Output collision/);
-});
+const sample = (body: string) => ({ id: "message-test", filename: "sample", body });
+const noAttachments: Attachments = { resolve: (_pointer, name) => ({ name: name ?? "File" }), forMessage: () => [] };
 
 test("Markdown recognizes math, headings, GFM, notes and alerts in their proper contexts", async () => {
-  const article = parseArticle(sample(String.raw`
+  const article = parseMarkdown(sample(String.raw`
 ## A title
 ### A title
 
@@ -86,8 +66,8 @@ $$z^2$$
   ].join("\n")));
   const math = [...walk(article.tree)].filter((node) => node.type === "blogMath");
   assert.deepEqual(math.map((node) => node.display), [false, true, true, true]);
-  assert.deepEqual(article.headings.map(({ id }) => id), ["a-title", "a-title-2"]);
-  assert.equal(article.titleHtml, "Using <code>date</code>");
+  assert.match(article.search.headings, /A title\nA title/);
+  assert.equal(titleText("Using `date`").html, "Using <code>date</code>");
   assert.match(article.search.body, /single/);
   assert.doesNotMatch(article.search.body, /x\^2|z\^2|codeMarker/);
   assert.match(article.search.code, /codeMarker/);
@@ -96,7 +76,7 @@ $$z^2$$
   const renderers = await createRenderers(cache, "test");
   try {
     const diagnostics: string[] = [];
-    const body = await renderArticle(article, renderers, (warning) => diagnostics.push(warning));
+    const body = await renderMarkdown(article, renderers, (warning) => diagnostics.push(warning));
     const { html, hasMath } = body;
     assert.deepEqual(diagnostics, []);
     assert.ok(hasMath);
@@ -115,10 +95,7 @@ $$z^2$$
       assert.ok(html.includes(`aria-label="Back to reference ${reference}"`));
       assert.ok(html.includes(`data-i18n-aria="footnoteBack" data-i18n-reference="${reference}"`));
     }
-    const page = articlePage(siteBase(), article, body);
-    const main = page.slice(page.indexOf("<main"), page.indexOf("</main>"));
-    assert.doesNotMatch(main, /\b(?:href)?lang=|language-tag|class="translation"/);
-    const diagramIds = Array.from(html.matchAll(/\sid="(mermaid-diagram-[^"]+)"/g), (match) => match[1]);
+    const diagramIds = Array.from(html.matchAll(/\sid="(message-test-diagram-[^"]+)"/g), (match) => match[1]);
     assert.ok(diagramIds.length >= 2);
     assert.equal(new Set(diagramIds).size, diagramIds.length);
   } finally {
@@ -127,19 +104,18 @@ $$z^2$$
   }
 });
 
-test("math assets cover every article across builds and disappear when all conversions fail", { timeout: 90_000 }, async (t) => {
-  const { build, directory, posts, output } = await createBuildFixture(t);
-  const source = (body: string) => `---\ntitle: Math\ndescription: Formula examples\npubDatetime: 2026-01-01T00:00:00Z\n---\n${body}\n`;
+test("math assets cover every conversation across builds and disappear when all conversions fail", { timeout: 90_000 }, async (t) => {
+  const { build, directory, chatgpt, output, writeChat } = await createBuildFixture(t);
   await Promise.all([
-    appendFile(join(directory, "site.config.ts"), '\nsite.publicUrl = "https://example.com/blog/nested/";\n'),
-    writeFile(join(posts, "first.md"), source(String.raw`\(\frac{x}{y}\) and \(\frac{x}{y}\)
+    appendFile(join(directory, "site.config.ts"), '\nsite.basePath = "/archive/nested/";\n'),
+    writeChat("first", String.raw`\(\frac{x}{y}\) and \(\frac{x}{y}\)
 
-\[\frac{x}{y}\]`)),
-    writeFile(join(posts, "second.md"), source(String.raw`$$\sqrt{z}$$`)),
-    writeFile(join(posts, "invalid.md"), source(String.raw`\(\frac{<&\)`)),
-    writeFile(join(posts, "plain.md"), source(String.raw`Regular text.
+\[\frac{x}{y}\]`),
+    writeChat("second", String.raw`$$\sqrt{z}$$`),
+    writeChat("invalid", String.raw`\(\frac{<&\)`),
+    writeChat("plain", String.raw`Regular text.
 
-[^unused]: \(x^2\)`)),
+[^unused]: \(x^2\)`),
   ]);
   const published = (file: string) => readFile(join(output, file), "utf8");
   const assets = join(output, "assets");
@@ -147,7 +123,7 @@ test("math assets cover every article across builds and disappear when all conve
   for (let attempt = 0; attempt < 2; attempt++) {
     const result = build();
     assert.equal(result.status, 0, result.stdout + result.stderr);
-    assert.match(result.stderr, /^invalid\.md:6: Missing close brace\s*$/);
+    assert.match(result.stderr, /^\/archive\/nested\/chatgpt\/invalid\.html#message-user:1: Missing close brace\s*$/);
     const css = await published("assets/mathjax.css");
     assert.match(css, /mjx-mfrac\s*\{/);
     assert.match(css, /mjx-msqrt\s*\{/);
@@ -161,30 +137,30 @@ test("math assets cover every article across builds and disappear when all conve
       assert.match(url, /^"\.\/fonts\/[\w-]+\.woff2"$/);
       assert.ok(fonts.includes(url.slice('"./fonts/'.length, -1)));
     }
-    const first = await published("first.html");
-    const second = await published("second.html");
+    const first = await published("chatgpt/first.html");
+    const second = await published("chatgpt/second.html");
     for (const html of [first, second]) {
-      assert.match(html, /<link rel="stylesheet" href="\/blog\/nested\/assets\/mathjax\.css">/);
+      assert.match(html, /<link rel="stylesheet" href="\/archive\/nested\/assets\/mathjax\.css">/);
       assert.doesNotMatch(html, /<svg|<script[^>]+src="[^"]*mathjax/i);
     }
     assert.equal((first.match(/jax="CHTML"[^>]*>/g) ?? []).length, 3);
     assert.equal((first.match(/jax="CHTML"[^>]*display="true"/g) ?? []).length, 1);
     assert.match(second, /jax="CHTML"[^>]*display="true"/);
-    const invalid = await published("invalid.html");
+    const invalid = await published("chatgpt/invalid.html");
     assert.match(invalid, /<code>\\frac\{&lt;&amp;<\/code>/);
     assert.doesNotMatch(invalid, /<mjx-/);
-    for (const file of ["invalid.html", "plain.html", "index.html", "404.html"]) {
+    for (const file of ["chatgpt/invalid.html", "chatgpt/plain.html", "index.html", "404.html"]) {
       assert.doesNotMatch(await published(file), /mathjax\.css/);
     }
   }
-  await Promise.all([rm(join(posts, "first.md")), rm(join(posts, "second.md"))]);
+  await Promise.all([rm(join(chatgpt, "first.json")), rm(join(chatgpt, "second.json"))]);
   const result = build();
   assert.equal(result.status, 0, result.stdout + result.stderr);
-  assert.match(result.stderr, /^invalid\.md:6: Missing close brace\s*$/);
+  assert.match(result.stderr, /^\/archive\/nested\/chatgpt\/invalid\.html#message-user:1: Missing close brace\s*$/);
   assert.ok(!(await readdir(assets)).some((file) => file === "mathjax.css" || file === "fonts"));
 });
 
-test("both index layouts retain the union of four batches and maximum counts per article and field", () => {
+test("both index layouts retain the union of four batches and maximum counts per conversation and field", () => {
   const documents = combineSegmentations([
     [searchDocument("a", { title: [["alpha", 2]], body: [["alpha", 1]] })],
     [searchDocument("a", { title: [["alpha", 1], ["beta", 3]] })],
@@ -243,53 +219,66 @@ test("split search preserves ranking, cross-index AND, and code opt-in", async (
 
 test("malformed code fences report mismatched and unclosed delimiters", () => {
   const warnings: string[] = [];
-  parseArticle(sample(["```bash", "echo example", "~~~"].join("\n")), (warning) => warnings.push(warning));
+  parseMarkdown(sample(["```bash", "echo example", "~~~"].join("\n")), (warning) => warnings.push(warning));
   assert.equal(warnings.length, 2);
   assert.match(warnings[0], /mismatched closing code fence/);
   assert.match(warnings[1], /unclosed code fence/);
+  warnings.length = 0;
+  parseMarkdown(sample(["Opening", "", "~~~bash", "echo example", "~~~"].join("\r")),
+    (warning) => warnings.push(warning));
+  assert.deepEqual(warnings, []);
 });
 
-test("the fixture articles build with stable sources, static math and equivalent browser search rankings", { timeout: 150_000 }, async (t) => {
-  const { posts: input, output, work: workDirectory, build } = await createBuildFixture(t, true);
-  const posts = await loadPosts(input);
-  assert.ok(posts.length > pageSize, "The fixture must exercise pagination");
+test("the fixture conversations build with stable sources, static math and equivalent browser search rankings", { timeout: 150_000 }, async (t) => {
+  const { chatgpt: input, output, work: workDirectory, build } = await createBuildFixture(t, true);
+  const filenames = (await readdir(input)).sort();
+  const raw = (await Promise.all(filenames.map(async (filename) =>
+    JSON.parse(await readFile(join(input, filename), "utf8"))))).flat();
+  const conversations = raw.map((record) => restoreChatGPT(record, noAttachments));
+  conversations.sort((a, b) => b.updated!.localeCompare(a.updated!));
+  assert.ok(conversations.length > pageSize, "The fixture must exercise pagination");
   const base = siteBase();
-  const pages = Math.ceil(posts.length / pageSize);
-  const urls = posts.map(({ id }) => publicPath(base, articleUrl(id)));
+  const pages = Math.ceil(conversations.length / pageSize);
+  const urls = conversations.map((doc) => publicPath(base, conversationPath(doc)));
   const hash = async (filename: string) =>
     createHash("sha256").update(await readFile(join(input, filename))).digest("hex");
-  const before = await Promise.all(posts.map((post) => hash(post.filename)));
+  const before = await Promise.all(filenames.map(hash));
   const result = build();
   assert.equal(result.status, 0, result.stdout + result.stderr);
   assert.equal(result.stderr, "");
   const files = await readdir(output);
-  assert.deepEqual(files.filter((file) => file.endsWith(".html")).sort(),
-    ["404.html", ...posts.map(({ id }) => articleFilename(id)),
-      ...Array.from({ length: pages }, (_, index) => listFilename(index + 1))].sort());
-  assert.ok(!files.includes("ja") && !files.includes("en"));
-  assert.deepEqual(await Promise.all(posts.map((post) => hash(post.filename))), before);
+  assert.deepEqual(files.filter((file) => file.endsWith(".html")).sort(), ["404.html", "index.html"]);
+  assert.equal((await readdir(join(output, "chatgpt"))).length, conversations.length);
+  assert.deepEqual(await Promise.all(filenames.map(hash)), before);
   const listedUrls = [];
   for (let page = 1; page <= pages; page++) {
-    const html = await readFile(join(output, listFilename(page)), "utf8");
-    assert.doesNotMatch(html, /article-filter|data-list-template|search-language|language-tag|\?lang=|mathjax\.css/);
-    listedUrls.push(...Array.from(html.matchAll(/<h2><a href="([^"]+)">/g), (match) => match[1]));
+    const html = await readFile(join(output, listPath("all", page).slice(1) || "index.html"), "utf8");
+    assert.doesNotMatch(html, /mathjax\.css/);
+    listedUrls.push(...Array.from(html.matchAll(/class="conversation-entry"><a href="([^"]+)"/g), (match) => match[1]));
   }
   assert.deepEqual(listedUrls, urls);
-  const featured = await readFile(join(output, articleFilename("Linux DNS #+ 日本語")), "utf8");
+  const featuredUrl = urls[conversations.findIndex(({ id }) => id === "Linux DNS #+ 日本語")];
+  const featured = await readFile(join(output, featuredUrl), "utf8");
   assert.match(featured, /class="math math-display"><mjx-container[^>]+jax="CHTML"/);
   assert.match(featured, /class="math math-inline"><mjx-container[^>]+jax="CHTML"/);
   assert.match(featured, /<svg[^>]+data-mermaid-version/);
   assert.match(featured, /class="shiki/);
-  const feed = await readFile(join(output, "feed.xml"), "utf8");
-  assert.equal((feed.match(/<item>/g) ?? []).length, 20);
-  const sitemap = await readFile(join(output, "sitemap.xml"), "utf8");
-  assert.equal((sitemap.match(/<loc>/g) ?? []).length, posts.length + pages);
+  assert.ok(!files.includes("feed.xml") && !files.includes("sitemap.xml"));
 
   const manifest: SearchManifest = JSON.parse(await readFile(join(output, "search/manifest.json"), "utf8"));
   const display: DisplayDocument[] = JSON.parse(await readFile(join(output, "search", manifest.documents), "utf8"));
-  assert.deepEqual(display.map(({ id, url }) => ({ id, url })), posts.map(({ id }, index) => ({ id, url: urls[index] })));
-  assert.ok(display.every((document) => !("language" in document)));
-  const searchDocs = posts.map((post) => parseArticle(post, () => {}).search);
+  assert.deepEqual(display.map(({ id, url }) => ({ id, url })), conversations.map(({ id }, index) =>
+    ({ id: "chatgpt/" + id, url: urls[index] })));
+  const renderers = await createRenderers(join(workDirectory, "render"), "test");
+  const searchDocs = [];
+  try {
+    for (const conversation of conversations) {
+      const rendered = await renderConversation(conversation, base, renderers, async ({ name }) => ({ name }), () => {});
+      searchDocs.push(rendered.search);
+    }
+  } finally {
+    renderers.dispose();
+  }
   const assets = await readdir(join(output, "assets"));
   assert.ok(!assets.some((file) => /icu|\.wasm$/i.test(file)));
   const shards = new Map();
@@ -334,4 +323,32 @@ test("the fixture articles build with stable sources, static math and equivalent
     assert.deepEqual(browser.fallback.urls, findTitleMatches(display, browser.fallback.query).map(({ url }) => url));
     assert.ok(!browser.fallback.loadedFullText, browser.name);
   }
+});
+
+test("archive restore preserves saved endpoints, filters private nodes, and refuses cyclic trees", () => {
+  const message = (role: string, text: string, content_type = "text", hidden = false) => ({
+    author: { role }, content: { content_type, parts: [text] }, metadata: { is_visually_hidden_from_conversation: hidden },
+  });
+  const raw = {
+    id: "branch", title: "A branch", current_node: "private",
+    mapping: {
+      root: { parent: null },
+      question: { parent: "root", message: message("user", "First question") },
+      edit: { parent: "root", message: message("user", "Edited question") },
+      answer: { parent: "edit", message: message("assistant", "Saved answer") },
+      private: { parent: "answer", message: message("assistant", "PRIVATE", "thoughts") },
+      recap: { parent: "private", message: message("assistant", "RECAP", "reasoning_recap") },
+      hidden: { parent: "recap", message: message("assistant", "HIDDEN", "text", true) },
+      future: { parent: "hidden", message: message("user", "Follow-up after export endpoint") },
+      alternate: { parent: "question", message: message("assistant", "Alternate answer") },
+    },
+  };
+  const conversation = restoreChatGPT(raw, noAttachments);
+  assert.deepEqual(conversation.selected, ["edit", "answer"]);
+  assert.deepEqual(conversation.alternatives, ["alternate", "future"]);
+  assert.equal(conversation.messages.find(({ id }) => id === "future")?.parent, "answer");
+  assert.doesNotMatch(JSON.stringify(conversation), /PRIVATE|RECAP|HIDDEN/);
+  assert.throws(() => restoreChatGPT({
+    ...raw, mapping: { ...raw.mapping, root: { parent: "future" } },
+  }, noAttachments), /Cyclic ChatGPT mapping/);
 });

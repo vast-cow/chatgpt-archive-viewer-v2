@@ -1,5 +1,5 @@
 {
-  "name": "static-blog-builder",
+  "name": "chatgpt-archive-viewer",
   "version": "1.0.0",
   "private": true,
   "type": "module",
@@ -11,7 +11,8 @@
     "preview": "npm run build && node src/build/preview.ts",
     "check": "tsc --noEmit",
     "test": "node --test tests/*.test.ts",
-    "clean": "node src/build/clean.ts"
+    "clean": "node src/build/clean.ts",
+    "serve": "node src/build/preview.ts"
   },
   "dependencies": {
     "esbuild": "0.28.2",

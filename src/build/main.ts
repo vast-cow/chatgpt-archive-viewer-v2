@@ -1,18 +1,22 @@
 import { build } from "esbuild";
-import { copyFile, mkdir, mkdtemp, open, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, open, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { search, siteBase } from "../../site.config.ts";
-import { parseArticle, renderArticle } from "../markdown/markdown.ts";
+import { loadAttachments } from "../archive/attachments.ts";
+import { restoreChatGPT } from "../archive/chatgpt.ts";
+import { restoreCodex } from "../archive/codex.ts";
+import { openArchive, readRecords } from "../archive/manifest.ts";
 import { createRenderers } from "../markdown/renderers.ts";
-import { combineSegmentations, writeSearchData } from "../search/build.ts";
+import { writeSearchManifest } from "../search/build.ts";
 import { findBrowsers } from "../search/browsers.ts";
-import { cleanSearchCache, collectSegmentations } from "../search/segmentation.ts";
-import type { DisplayDocument } from "../search/types.ts";
-import { rss, sitemap } from "../templates/feeds.ts";
-import { articlePage, articlesPage, notFoundPage, publicPath } from "../templates/pages.ts";
-import { articleFilename, articleUrl, listFilename, loadPosts, pageSize } from "./posts.ts";
+import { buildRuns, streamShards } from "../search/merge.ts";
+import { cleanSearchCache, segmentBatches } from "../search/segmentation.ts";
+import type { ListDocument, SearchDocument } from "../search/types.ts";
+import { archiveListPage, listPath, listSources, notFoundPage, pageSize } from "../templates/pages.ts";
+import { publishAttachments } from "./attachments.ts";
+import { conversationPath, renderConversation } from "./conversation.ts";
 
 const root = fileURLToPath(new URL("../../", import.meta.url));
 const output = join(root, "dist");
@@ -65,10 +69,30 @@ async function publish(staging: string, work: string) {
   }
 }
 
+async function outputBytes(directory: string): Promise<number> {
+  let bytes = 0;
+  for (const entry of await readdir(directory, { withFileTypes: true })) {
+    const path = join(directory, entry.name);
+    bytes += entry.isDirectory() ? await outputBytes(path) : (await stat(path)).size;
+  }
+  return bytes;
+}
+
 const start = performance.now();
+const seconds = () => ((performance.now() - start) / 1000).toFixed(1);
+const mib = (bytes: number) => (bytes / (1024 * 1024)).toFixed(1) + " MiB";
 const browsers = await findBrowsers(search);
-const posts = await loadPosts(join(root, "posts"));
-await mkdir(cache, { recursive: true });
+const archive = await openArchive(join(root, "archive"));
+const fileGroups = [
+  { files: archive.files("conversations.json"), restore: restoreChatGPT },
+  { files: archive.files("codex.json"), restore: restoreCodex },
+];
+const sizes = new Map<string, number>();
+for (const { files } of fileGroups) {
+  for (const file of files) sizes.set(file, (await stat(await archive.locate(file))).size);
+}
+const totalInput = [...sizes.values()].reduce((sum, size) => sum + size, 0);
+await mkdir(cache, { recursive: true, mode: 0o700 });
 const lockPath = join(cache, "build.lock");
 const lock = await open(lockPath, "wx").catch((error: NodeJS.ErrnoException) => {
   if (error.code === "EEXIST") throw new Error("A build is already running or left a lock in .cache/build.lock.");
@@ -76,55 +100,130 @@ const lock = await open(lockPath, "wx").catch((error: NodeJS.ErrnoException) => 
 });
 
 let work: string | undefined;
+let published = false;
 try {
   work = await mkdtemp(join(cache, "build-"));
   const staging = join(work, "site");
   await mkdir(staging);
-  const articles = posts.map((post) => parseArticle(post));
-  const segmented = combineSegmentations(await collectSegmentations(articles.map(({ search }) => search), search, {
-    browsers,
-    cacheDirectory: searchCache,
-    workDirectory: work,
-    refresh: process.argv.slice(2).includes("--refresh-search-cache"),
-  }));
-  const display: DisplayDocument[] = articles.map(({ post, title }) => ({
-    id: post.id, title, description: post.description,
-    published: post.published.toISOString(), url: publicPath(base, articleUrl(post.id)),
-  }));
-  const pages = Math.max(1, Math.ceil(posts.length / pageSize));
+  for (const directory of ["chatgpt", "codex", "attachments", "list"]) await mkdir(join(staging, directory));
+  await writeAssets(staging);
+  const attachments = await loadAttachments(archive);
+  const copyAttachment = publishAttachments(archive, join(staging, "attachments"));
   const save = (filename: string, contents: string) => writeFile(join(staging, filename), contents);
   const mermaid = JSON.parse(await readFile(join(root, "node_modules/mermaid/package.json"), "utf8"));
-  await writeAssets(staging);
   const renderers = await createRenderers(join(cache, "render"), mermaid.version);
+  const display: ListDocument[] = [];
+  const paths = new Set<string>();
+  const searchInputs: string[] = [];
+  const searchDirectory = work;
+  let searchBatch: SearchDocument[] = [];
+  let batchBytes = 0;
+  async function flushSearchBatch() {
+    if (!searchBatch.length) return;
+    const path = join(searchDirectory, `input-${searchInputs.length}.json`);
+    await writeFile(path, JSON.stringify(searchBatch));
+    searchInputs.push(path);
+    searchBatch = [];
+    batchBytes = 0;
+  }
+  let completedInput = 0;
+  let htmlBytes = 0;
+  let warnings = 0;
+  let statusAt = 0;
+  let hasMath = false;
+  function warn(message: string) {
+    warnings++;
+    if (warnings <= 10) console.warn(message);
+  }
   try {
-    let hasMath = false;
-    for (const [index, article] of articles.entries()) {
-      const { post } = article;
-      const body = await renderArticle(article, renderers);
-      hasMath ||= body.hasMath;
-      const html = articlePage(base, article, body, articles[index - 1], articles[index + 1]);
-      await save(articleFilename(post.id), html);
+    for (const { files, restore } of fileGroups) {
+      for (const file of files) {
+        const records = await readRecords(archive, file);
+        const size = sizes.get(file)!;
+        for (const [index, raw] of records.entries()) {
+          const conversation = restore(raw, attachments);
+          const path = conversationPath(conversation);
+          if (paths.has(path)) throw new Error(`Duplicate conversation URL ${path}.`);
+          paths.add(path);
+          const result = await renderConversation(conversation, base, renderers, copyAttachment, warn);
+          hasMath ||= result.hasMath;
+          await save(path.slice(1), result.html);
+          htmlBytes += Buffer.byteLength(result.html);
+          display.push(result.meta);
+          const bytes = Buffer.byteLength(JSON.stringify(result.search));
+          if (searchBatch.length >= 96 || batchBytes + bytes > 2 * 1024 * 1024) await flushSearchBatch();
+          searchBatch.push(result.search);
+          batchBytes += bytes;
+          if (performance.now() >= statusAt) {
+            const percent = (completedInput + size * ((index + 1) / records.length)) / totalInput * 100;
+            console.log(`Rendered ${display.length.toLocaleString("en")} conversations (${percent.toFixed(1)}% of input) · ${seconds()} s · ${mib(htmlBytes)} HTML`);
+            statusAt = performance.now() + 5000;
+          }
+        }
+        completedInput += size;
+      }
     }
     if (hasMath) await writeMathAssets(staging, await renderers.mathStylesheet());
   } finally {
     renderers.dispose();
   }
+  if (warnings) console.log(`Rendered with ${warnings} Markdown or renderer warning(s). Unsupported content falls back to text.`);
+  await flushSearchBatch();
+  console.log(`Rendered ${display.length.toLocaleString("en")} conversations (100.0% of input) · ${seconds()} s · ${mib(htmlBytes)} HTML`);
 
-  for (let page = 1; page <= pages; page++) await save(listFilename(page), articlesPage(base, articles, page));
-  await Promise.all([
-    save("404.html", notFoundPage(base)),
-    save("feed.xml", rss(base, articles)),
-    save("sitemap.xml", sitemap(base, articles, pages)),
-  ]);
+  const chatgpt = display.filter((doc) => doc.source === "chatgpt")
+    .sort((a, b) => b.published.localeCompare(a.published));
+  const codex = display.filter((doc) => doc.source === "codex");
+  const ordered = [...chatgpt, ...codex];
+  const bySource = { all: ordered, chatgpt, codex };
+  let pages = 0;
+  for (const source of listSources) {
+    const entries = bySource[source];
+    for (let page = 1; page <= Math.max(1, Math.ceil(entries.length / pageSize)); page++) {
+      const filename = listPath(source, page).slice(1) || "index.html";
+      await save(filename, archiveListPage(base, entries, source, page));
+      pages++;
+    }
+  }
+  await save("404.html", notFoundPage(base));
 
-  const manifest = await writeSearchData(join(staging, "search"), segmented, display);
+  const segmentFiles: string[][] = searchInputs.map(() => []);
+  console.log(`Segmenting ${display.length.toLocaleString("en")} conversations in ${searchInputs.length} work batches · ${seconds()} s`);
+  await segmentBatches(async function* () {
+    for (const path of searchInputs) yield JSON.parse(await readFile(path, "utf8")) as SearchDocument[];
+  }, search, {
+    browsers, cacheDirectory: searchCache, workDirectory: work,
+    refresh: process.argv.slice(2).includes("--refresh-search-cache"),
+  }, async (browser, batch, documents) => {
+    const path = join(searchDirectory, `segments-${batch}-${browser}.json`);
+    await writeFile(path, JSON.stringify(documents));
+    segmentFiles[batch][browser] = path;
+  });
+  console.log(`Merging search tokens · ${seconds()} s`);
+  const ids = ordered.map(({ id }) => id);
+  const runs = await buildRuns(work, segmentFiles, new Map(ids.map((id, index) => [id, index])));
+  const manifest = await writeSearchManifest(join(staging, "search"), ordered,
+    (kind) => streamShards(searchDirectory, runs[kind], ids, kind));
+  const bytes = await outputBytes(staging);
   await publish(staging, work);
-  if (search.cache) await cleanSearchCache(searchCache, posts.map(({ id }) => id));
-  const kib = (sizes: { size: number }[]) => (sizes.reduce((sum, shard) => sum + shard.size, 0) / 1024).toFixed(1);
-  console.log(`Built ${posts.length} articles and ${pages} list pages in ${((performance.now() - start) / 1000).toFixed(2)} s.`);
-  console.log(`Search shards (gzip): ${manifest.text.length} text, ${kib(manifest.text)} KiB; ${manifest.code.length} code, ${kib(manifest.code)} KiB.`);
+  published = true;
+  if (search.cache) await cleanSearchCache(searchCache, ids);
+  const peak = mib(process.resourceUsage().maxRSS * 1024);
+  console.log(`Built ${chatgpt.length} ChatGPT and ${codex.length} Codex conversations, plus ${pages} list pages, in ${seconds()} s.`);
+  console.log(`Output: ${mib(bytes)} · peak Node RSS: ${peak} · search shards: ${manifest.text.length} text, ${manifest.code.length} code.`);
 } finally {
-  await lock.close();
-  await rm(lockPath, { force: true });
-  if (work) await rm(work, { recursive: true, force: true });
+  try {
+    if (work) {
+      const previous = join(work, "previous");
+      const needsRecovery = !published && await stat(previous).then(() => true, (error: NodeJS.ErrnoException) => {
+        if (error.code !== "ENOENT") throw error;
+        return false;
+      });
+      if (needsRecovery) console.error(`The previous output is still available at ${previous}.`);
+      else await rm(work, { recursive: true, force: true });
+    }
+  } finally {
+    await lock.close();
+    await rm(lockPath, { force: true });
+  }
 }

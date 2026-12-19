@@ -59,12 +59,13 @@ interface Batch {
   input: SearchDocument[];
   json: string;
   bytes: number;
+  save?: (documents: SegmentedDocument[]) => Promise<void>;
 }
 
-function* createBatches(input: SearchDocument[]): Generator<Batch, void> {
+function* createBatches(input: SearchDocument[], first: number): Generator<Batch, void> {
   let offset = 0;
   let next: { json: string; bytes: number } | undefined;
-  for (let number = 1; offset < input.length; number++) {
+  for (let number = first; offset < input.length; number++) {
     const prefix = `{"batch":${number},"documents":[`;
     let bytes = prefix.length + 2; // Include the closing bracket and brace.
     const serialized: string[] = [];
@@ -91,7 +92,7 @@ function validateBatch(value: unknown, batch: Batch) {
     throw new Error(`Invalid segmentation response for batch ${batch.number}.`);
   }
   if (!Array.isArray(value.documents) || value.documents.length !== batch.input.length) {
-    throw new Error(`Expected segmentation for ${batch.input.length} article(s) in batch ${batch.number}.`);
+    throw new Error(`Expected segmentation for ${batch.input.length} conversation(s) in batch ${batch.number}.`);
   }
   return value.documents.map((document, index) => validateDocument(document, batch.input[index]));
 }
@@ -138,17 +139,16 @@ async function serveSegmentation(script: string) {
   if (typeof address !== "object" || !address) throw new Error("Could not open the search segmentation server.");
   return {
     async run(
-      name: string, input: SearchDocument[], visit: VisitBrowser, timeout: number,
-      save: (documents: SegmentedDocument[]) => Promise<void>,
+      name: string, batches: AsyncGenerator<Batch>, first: Batch, visit: VisitBrowser, timeout: number,
     ) {
-      const batches = createBatches(input);
       let resolve!: (count: number) => void;
       let reject!: (error: unknown) => void;
       const result = new Promise<number>((onResult, onError) => {
         resolve = onResult;
         reject = onError;
       });
-      let phase: "input" | "result" | "saving" | "finished" = "input";
+      let phase: "input" | "loading" | "result" | "saving" | "finished" = "input";
+      let initial: Batch | undefined = first;
       let batch: Batch;
       let count = 0;
       let deadline: ReturnType<typeof setTimeout> | undefined;
@@ -173,18 +173,26 @@ async function serveSegmentation(script: string) {
             fail(new Error("Unexpected search batch request before the previous batch completed."));
             return;
           }
-          const next = batches.next();
-          if (next.done) {
-            phase = "finished";
-            clearTimeout(deadline);
-            response.writeHead(204, { "Cache-Control": "no-store" }).end();
-            resolve(count);
-            return;
-          }
-          batch = next.value;
-          phase = "result";
-          armDeadline();
-          send(response, "application/json", batch.json);
+          phase = "loading";
+          pending = (initial ? Promise.resolve({ done: false as const, value: initial }) : batches.next())
+            .then((next) => {
+              if (phase !== "loading") return;
+              if (next.done) {
+                phase = "finished";
+                clearTimeout(deadline);
+                response.writeHead(204, { "Cache-Control": "no-store" }).end();
+                resolve(count);
+                return;
+              }
+              batch = next.value;
+              phase = "result";
+              armDeadline();
+              send(response, "application/json", batch.json);
+            }).catch((error: unknown) => {
+              response.writeHead(500).end();
+              fail(error);
+            });
+          initial = undefined;
           return;
         }
 
@@ -210,7 +218,7 @@ async function serveSegmentation(script: string) {
           }
           const documents = validateBatch(data, current);
           clearTimeout(deadline);
-          await save(documents);
+          await current.save?.(documents);
           if (phase !== "saving") return;
           count++;
           phase = "input";
@@ -231,6 +239,7 @@ async function serveSegmentation(script: string) {
         clearTimeout(deadline);
         if (incoming && !incoming.complete) incoming.destroy();
         await pending;
+        await batches.return(undefined);
       }
     },
     async close() {
@@ -275,8 +284,8 @@ async function isCacheDirectory(path: string) {
   }
 }
 
-export async function cleanSearchCache(directory: string, articleIds: readonly string[]) {
-  const valid = new Set(articleIds.map(cacheFilename));
+export async function cleanSearchCache(directory: string, conversationIds: readonly string[]) {
+  const valid = new Set(conversationIds.map(cacheFilename));
   let deleted = 0;
   const warn = (error: unknown) => console.warn("Could not clean up the search cache.", error);
   try {
@@ -305,10 +314,17 @@ export async function cleanSearchCache(directory: string, articleIds: readonly s
   console.log(`Search cache cleanup: deleted ${deleted} obsolete file(s).`);
 }
 
-export async function collectSegmentations(
-  documents: readonly SearchDocument[], config: SearchConfig,
-  options: { cacheDirectory: string; workDirectory: string; refresh?: boolean; browsers?: Browser[] },
-): Promise<SegmentedDocument[][]> {
+interface SegmentationOptions {
+  cacheDirectory: string;
+  workDirectory: string;
+  refresh?: boolean;
+  browsers?: Browser[];
+}
+
+export async function segmentBatches(
+  inputs: () => AsyncIterable<SearchDocument[]>, config: SearchConfig, options: SegmentationOptions,
+  save: (browser: number, batch: number, documents: SegmentedDocument[]) => Promise<void>,
+) {
   try {
     if (!Number.isInteger(config.concurrency) || config.concurrency < 1) throw new Error("Search concurrency must be a positive integer.");
     if (!Number.isInteger(config.timeout) || config.timeout < 1 || config.timeout > 2_147_483_647) {
@@ -324,51 +340,64 @@ export async function collectSegmentations(
       config.cache ? bundle("./segment-documents.ts").then(digest) : undefined,
     ]);
     const tokenizer = segmenter === compatibleSegmenter ? legacySegmenter : segmenter;
-    if (new Set(documents.map(({ id }) => id)).size !== documents.length) {
-      throw new Error("Search articles must have unique IDs.");
-    }
-    const inputs = documents.map((source) => ({
-      source, filename: cacheFilename(source.id), hash: digest(JSON.stringify(source)),
-    }));
     const abort = new AbortController();
     let server: ReturnType<typeof serveSegmentation> | undefined;
-    const results: SegmentedDocument[][] = [];
     let next = 0;
     const work = await mkdtemp(join(options.workDirectory, "browsers-"));
     async function processBrowsers() {
       while (!abort.signal.aborted && next < browsers.length) {
         const index = next++;
         const browser = browsers[index];
-        results[index] = await withBrowser(browser, join(work, browser.name), config.timeout, abort.signal, async ({ version, visit }) => {
+        await withBrowser(browser, join(work, browser.name), config.timeout, abort.signal, async ({ version, visit }) => {
           const fingerprint = [cacheVersion, tokenizer, browser.name, browser.executable, version];
           const directory = join(options.cacheDirectory, browser.name);
-          const entries: { source: SearchDocument; path: string; key: string; cached?: SegmentedDocument }[] = [];
-          for (const { source, filename, hash } of inputs) {
-            abort.signal.throwIfAborted();
-            const path = join(directory, filename);
-            const key = digest(JSON.stringify([...fingerprint, hash]));
-            const cached = config.cache && !options.refresh ? await readCache(path, key, source) : undefined;
-            entries.push({ source, path, key, cached });
-          }
-          const missing = entries.filter(({ cached }) => !cached);
-          console.log(`Search segmentation ${browser.name} (${version}): ${entries.length - missing.length} cached, ${missing.length} to segment.`);
-          if (missing.length) {
-            abort.signal.throwIfAborted();
-            const endpoint = await (server ??= serveSegmentation(script));
-            let saved = 0;
-            const count = await endpoint.run(browser.name, missing.map(({ source }) => source), visit, config.timeout,
-              async (segmented) => {
-                if (config.cache && saved === 0) await mkdir(directory, { recursive: true });
-                for (const document of segmented) {
-                  abort.signal.throwIfAborted();
-                  const entry = missing[saved++];
-                  if (config.cache) await writeCache(entry.path, entry.key, document);
-                  entry.cached = document;
+          if (config.cache) await mkdir(directory, { recursive: true });
+          let cachedCount = 0;
+          let pendingCount = 0;
+
+          async function* prepare() {
+            let group = 0;
+            let number = 1;
+            for await (const input of inputs()) {
+              abort.signal.throwIfAborted();
+              const segmented: SegmentedDocument[] = new Array(input.length);
+              const missing: { offset: number; source: SearchDocument; path: string; key: string }[] = [];
+              for (const [offset, source] of input.entries()) {
+                abort.signal.throwIfAborted();
+                const path = join(directory, cacheFilename(source.id));
+                const key = config.cache ? digest(JSON.stringify([...fingerprint, digest(JSON.stringify(source))])) : "";
+                const cached = config.cache && !options.refresh ? await readCache(path, key, source) : undefined;
+                if (cached) {
+                  cachedCount++;
+                  segmented[offset] = cached;
+                } else {
+                  pendingCount++;
+                  missing.push({ offset, source, path, key });
                 }
-              });
+              }
+              let processed = 0;
+              for (const batch of createBatches(missing.map(({ source }) => source), number)) {
+                number++;
+                yield { ...batch, async save(documents: SegmentedDocument[]) {
+                  for (const document of documents) {
+                    abort.signal.throwIfAborted();
+                    const { offset, path, key } = missing[processed++];
+                    if (config.cache) await writeCache(path, key, document);
+                    segmented[offset] = document;
+                  }
+                } };
+              }
+              await save(index, group++, segmented);
+            }
+          }
+          const batches = prepare();
+          const first = await batches.next();
+          if (!first.done) {
+            const endpoint = await (server ??= serveSegmentation(script));
+            const count = await endpoint.run(browser.name, batches, first.value, visit, config.timeout);
             console.log(`Search segmentation ${browser.name}: processed ${count} batch(es).`);
           }
-          return entries.map(({ cached }) => cached!);
+          console.log(`Search segmentation ${browser.name} (${version}): ${cachedCount} cached, ${pendingCount} to segment.`);
         });
       }
     }
@@ -379,7 +408,6 @@ export async function collectSegmentations(
       await Promise.all(Array.from({ length: Math.min(config.concurrency, browsers.length) }, () =>
         processBrowsers().catch((error: unknown) => abort.abort(error))));
       abort.signal.throwIfAborted();
-      return results;
     } finally {
       process.off("SIGINT", interrupt);
       process.off("SIGTERM", interrupt);
@@ -395,4 +423,16 @@ export async function collectSegmentations(
       "or an executable path. WebKitGTK also requires Xvfb. Increase search.timeout for slow browser startup or segmentation.",
     { cause: error });
   }
+}
+
+export async function collectSegmentations(
+  documents: readonly SearchDocument[], config: SearchConfig, options: SegmentationOptions,
+): Promise<SegmentedDocument[][]> {
+  if (new Set(documents.map(({ id }) => id)).size !== documents.length) {
+    throw new Error("Search conversations must have unique IDs.");
+  }
+  const results: SegmentedDocument[][] = [];
+  await segmentBatches(async function* () { yield [...documents]; }, config, options,
+    async (browser, _batch, batch) => { results[browser] = batch; });
+  return results;
 }

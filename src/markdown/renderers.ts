@@ -23,6 +23,7 @@ export async function createRenderers(cache: string, mermaidVersion: string) {
   const highlighter = await createHighlighter({ themes: Object.values(themes), langs: [] });
   let mathjax: ReturnType<typeof init> | undefined;
   const mathCache = new Map<string, Promise<string>>();
+  const loaded = new Set<BundledLanguage>();
 
   async function renderMath(source: string, display: boolean) {
     const mj = await (mathjax ??= init(mathSettings).then((instance) => {
@@ -63,6 +64,7 @@ export async function createRenderers(cache: string, mermaidVersion: string) {
       if (cached) return cached;
       const result = renderMath(source, display);
       mathCache.set(key, result);
+      if (mathCache.size > 2048) mathCache.delete(mathCache.keys().next().value!);
       return result;
     },
     async mathStylesheet() {
@@ -88,7 +90,10 @@ export async function createRenderers(cache: string, mermaidVersion: string) {
         return `<pre><code>${escapeHtml(source)}</code></pre>`;
       }
       const language = lang as BundledLanguage;
-      await highlighter.loadLanguage(language);
+      if (!loaded.has(language)) {
+        await highlighter.loadLanguage(language);
+        loaded.add(language);
+      }
       return highlighter.codeToHtml(source, { lang: language, themes, defaultColor: false });
     },
     dispose() { highlighter.dispose(); },

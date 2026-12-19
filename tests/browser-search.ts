@@ -57,7 +57,7 @@ async function observeSearch(mixed: string): Promise<BrowserObservation> {
     return {
       input, links, status, code, query, launch, order, language: get<HTMLSelectElement>("#ui-language"),
       notice: get("#search-limited"), unavailable: get("#search-unavailable"),
-      retry: get<HTMLButtonElement>("#search-retry"), dialog: get<HTMLDialogElement>("#search-dialog"),
+      retry: get<HTMLButtonElement>("#search-retry"), more: get<HTMLButtonElement>("#search-more"), dialog: get<HTMLDialogElement>("#search-dialog"),
       marks: (selector = "") => [...doc.querySelectorAll(`#search-results ${selector} mark`)].map((mark) => mark.textContent),
     };
   }
@@ -75,30 +75,31 @@ async function observeSearch(mixed: string): Promise<BrowserObservation> {
     }
   }
   function expectCount() {
+    while (!live.more.hidden) live.more.click();
     const count = live.links().length;
     if (new Set(live.links()).size !== count) throw new Error("Duplicate articles in result count.");
-    expectStatus("complete", count === 0 ? "No matching articles." : count === 1 ? "1 article found" : `${count} articles found`);
+    expectStatus("complete", count === 0 ? "No matching conversations." : count === 1 ? "1 conversation found" : `${count} conversations found`);
   }
-  expectStatus("recent", "Latest articles");
+  expectStatus("recent", "Browse conversations");
   if (live.links().length !== 20 || live.status.getAttribute("aria-live") !== "polite") {
     throw new Error("The initial search view lost its recent articles or live status.");
   }
   live.input("iostream", false, "title-first");
   expectStatus("searching", "Searching full text…");
   await waitFor(() => live.status.dataset.state === "complete", "code excluded");
-  expectStatus("complete", "No matching articles.");
+  expectStatus("complete", "No matching conversations.");
   live.code.checked = true;
   live.code.dispatchEvent(new Event("change"));
   await waitFor(() => live.status.dataset.state === "complete", "code included");
-  expectStatus("complete", "1 article found");
+  expectStatus("complete", "1 conversation found");
   if (live.links().length !== 1) throw new Error("The result count disagrees with code search.");
   if (live.marks().length) throw new Error("A code-only match highlighted visible text.");
   live.language.value = "ja";
   live.language.dispatchEvent(new Event("change"));
-  expectStatus("complete", "1件の記事が見つかりました");
+  expectStatus("complete", "1件の会話が見つかりました");
   live.language.value = "en";
   live.language.dispatchEvent(new Event("change"));
-  expectStatus("complete", "1 article found");
+  expectStatus("complete", "1 conversation found");
   live.input("Ｌｉｎｕｘ　ＤＮＳ", false, "title-first");
   expectStatus("searching", "1 title match · Searching full text…");
   if (live.marks("a").join(" ") !== "Linux DNS" || live.marks("p").join(" ") !== "Linux") {
@@ -123,7 +124,7 @@ async function observeSearch(mixed: string): Promise<BrowserObservation> {
       live.order.value = order;
       live.order.dispatchEvent(new Event("change"));
     }
-    expectStatus("complete", "3 articles found");
+    expectStatus("complete", "3 conversations found");
     expectCount();
     searches.push({ query, terms: termsFor(query), includeCode: false, order, urls: live.links() });
   }
@@ -173,7 +174,7 @@ async function observeSearch(mixed: string): Promise<BrowserObservation> {
     await waitFor(() => pendingId() > id, "current request");
     respond({ id: pendingId(), hits: [], terms: ["dns"] });
     await waitFor(() => stale.status.dataset.state === "complete", "current result");
-    if (stale.status.textContent !== "2 articles found" || !stale.unavailable.hidden) {
+    if (stale.status.textContent !== "2 conversations found" || !stale.unavailable.hidden) {
       throw new Error("The current Worker response did not survive the obsolete request.");
     }
   }
@@ -294,7 +295,7 @@ async function observeSearch(mixed: string): Promise<BrowserObservation> {
     } else {
       await waitFor(() => ui.status.dataset.state === "complete", `${mode} updated results`);
       if (ui.links().join(" ") !== "/new-title.html /new-body.html" ||
-          ui.status.textContent !== "2 articles found" || ui.code.disabled || !ui.retry.hidden) {
+          ui.status.textContent !== "2 conversations found" || ui.code.disabled || !ui.retry.hidden) {
         throw new Error(`${mode} did not switch to the updated metadata and index together.`);
       }
     }
@@ -358,6 +359,7 @@ const mediaTypes: Record<string, string> = {
 export async function checkBrowserSearch(config: SearchConfig, base: URL, output: string, work: string, mixed: string) {
   const html = (await readFile(join(output, "index.html"), "utf8"))
     .replaceAll(`"${base.pathname}assets/`, '"./assets/')
+    .replace(`"${base.pathname}search/manifest.json"`, '"/sidebar-search/manifest.json"')
     .replace(`"${base.pathname}search/manifest.json"`, '"./search/manifest.json"');
   const browsers = await findBrowsers(config);
   const published: SearchManifest = JSON.parse(await readFile(join(output, "search/manifest.json"), "utf8"));
@@ -410,16 +412,23 @@ export async function checkBrowserSearch(config: SearchConfig, base: URL, output
           else processResult(observation);
           return;
         }
-        const mode = /^\/(live|limited|stale|creation|runtime|startup-timeout|response-timeout|fetch|unsupported|manifest|documents|updates|legacy|incompatible)\/(?:(assets|search)\/([\w.-]+))?$/
+        if (request.url?.startsWith("/sidebar-search/")) {
+          const file = request.url.slice("/sidebar-search/".length);
+          if (file === "manifest.json" || file === published.documents) {
+            return reply(await readFile(join(output, "search", file), "utf8"), "application/json");
+          }
+        }
+        const mode = /^\/(live|limited|stale|creation|runtime|startup-timeout|response-timeout|fetch|unsupported|manifest|documents|updates|legacy|incompatible)\/(?:(assets|search)\/([\w.-]+)|(setup\.js))?$/
           .exec(request.url ?? "");
         if (mode) {
-          const [, name, directory, file] = mode;
+          const [, name, directory, file, setupScript] = mode;
           const versionTest = ["updates", "legacy", "incompatible"].includes(name);
           if (!directory) {
             const setup = 'localStorage.clear(); localStorage.setItem("blog-interface-language", "en");' +
               (name === "limited" ? "Intl.Segmenter = undefined;" :
                 (versionTest || ["live", "manifest", "documents"].includes(name) ? "" : `(${setUpWorkerFailure})(${JSON.stringify(name)});`));
-            return reply(html.replace("</head>", `<script>${setup}</script></head>`), "text/html");
+            if (setupScript) return reply(setup, "text/javascript");
+            return reply(html.replace("</head>", '<script src="./setup.js"></script></head>'), "text/html");
           }
           const count = requestCount(name, file) + 1;
           requests.set(`${name}/${file}`, count);

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { lstat, mkdir, readdir, readFile, rename, rm, symlink, writeFile } from "node:fs/promises";
+import { lstat, mkdir, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { createHash } from "node:crypto";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -16,9 +16,6 @@ import { createBuildFixture } from "./build-fixture.ts";
 
 const disabled = { chrome: false, chromium: false, firefox: false, webkitgtk: false };
 const config: SearchConfig = { browsers: disabled, timeout: 30_000, concurrency: 2, cache: true };
-const article = (body: string) =>
-  `---\ntitle: Browser Search\ndescription: Test indexing\npubDatetime: 2026-01-01T00:00:00Z\n---\n${body}\n`;
-
 function writeBrowser(path: string, script: string) {
   return writeFile(path, `#!${process.execPath}
     (async () => {
@@ -81,11 +78,11 @@ test("search generations are deterministic and track metadata and index changes"
 });
 
 test("browser configuration failures and invalid responses preserve published output", { timeout: 60_000 }, async (t) => {
-  const { directory, posts, output, cache, configure, build } = await createBuildFixture(t);
+  const { directory, chatgpt, writeChat, output, cache, configure, build } = await createBuildFixture(t);
   await mkdir(output);
   await Promise.all([
-    writeFile(join(posts, "first.md"), article("DNS 設定")),
-    writeFile(join(posts, "second.md"), article("Chrome C++ example.com")),
+    writeChat("first", "DNS 設定"),
+    writeChat("second", "Chrome C++ example.com"),
     writeFile(join(output, "existing.txt"), "previous output"),
   ]);
   const wrapper = join(directory, "browser");
@@ -103,7 +100,7 @@ test("browser configuration failures and invalid responses preserve published ou
     { browsers: { ...disabled, chrome: wrapper }, script: browserRequests + `
       const { batch } = await (await next()).json();
       await post({ batch, documents: [] });
-    `, error: /expected segmentation for 2 article/i },
+    `, error: /expected segmentation for 2 conversation/i },
     { browsers: { ...disabled, chrome: wrapper }, script: browserRequests + `
       const { batch, documents } = await (await next()).json();
       await post({ batch, documents: documentsFor(documents).map((document) => ({ ...document, title: [["browser", 500]] })) });
@@ -111,12 +108,12 @@ test("browser configuration failures and invalid responses preserve published ou
     { browsers: { ...disabled, chrome: wrapper }, script: browserRequests + `
       const { batch, documents } = await (await next()).json();
       await post({ batch, documents: documentsFor(documents).reverse() });
-    `, error: /invalid segmentation document for first/i },
+    `, error: /invalid segmentation document for chatgpt\/first/i },
     { browsers: { ...disabled, chrome: wrapper }, script: browserRequests + `
       const { batch, documents } = await (await next()).json();
       const [first] = documentsFor(documents);
       await post({ batch, documents: [first, first] });
-    `, error: /invalid segmentation document for second/i },
+    `, error: /invalid segmentation document for chatgpt\/second/i },
     { browsers: { ...disabled, chrome: wrapper }, script: browserRequests + `
       const { batch, documents } = await (await next()).json();
       await post({ batch: batch + 1, documents: documentsFor(documents) });
@@ -136,22 +133,21 @@ test("browser configuration failures and invalid responses preserve published ou
     assert.equal(result.status, 1, result.error?.message ?? result.stdout + result.stderr);
     assert.match(result.stderr, error);
     if (browsers !== disabled) assert.match(result.stderr, /In site.config.ts/);
-    if (timesOut) assert.match(result.stdout, /0 cached, 2 to segment/);
     assert.deepEqual(await readdir(output), ["existing.txt"]);
     assert.equal(await readFile(join(output, "existing.txt"), "utf8"), "previous output");
-    assert.deepEqual(await readdir(cache).catch((error) => {
+    assert.deepEqual((await readdir(cache).catch((error) => {
       if (error.code === "ENOENT") return [];
       throw error;
-    }), []);
+    })).filter((name) => name !== "render"), []);
   }
 });
 
 test("search cache tracks articles and browser versions and refreshes on demand", { timeout: 120_000 }, async (t) => {
   const [first, second] = await findBrowsers(search);
-  const { directory, posts, cache, configure, build: invoke } = await createBuildFixture(t);
+  const { directory, chatgpt, writeChat, cache, configure, build: invoke } = await createBuildFixture(t);
   await Promise.all([
-    writeFile(join(posts, "first.md"), article("DNS 設定")),
-    writeFile(join(posts, "second.md"), article("Chrome C++ example.com")),
+    writeChat("first", "DNS 設定"),
+    writeChat("second", "Chrome C++ example.com"),
   ]);
   const wrapper = join(directory, "browser");
   function writeVersion(version: string) {
@@ -184,7 +180,7 @@ test("search cache tracks articles and browser versions and refreshes on demand"
     build(2, 0, 0, 2);
   }
   build(2, 0);
-  await writeFile(join(posts, "first.md"), article("Updated 日本語"));
+  await writeChat("first", "Updated 日本語");
   build(1, 1);
   await writeVersion("2.0");
   build(0, 2, 2, 0);
@@ -199,16 +195,16 @@ test("search cache tracks articles and browser versions and refreshes on demand"
 
 test("cache cleanup removes obsolete hashes from known browser directories only after publication", { timeout: 60_000 }, async (t) => {
   const fixture = await createBuildFixture(t);
-  const { directory, posts, cache, output } = fixture;
+  const { directory, chatgpt, writeChat, cache, output } = fixture;
   const wrapper = join(directory, "browser");
   const browserConfig = { ...config, browsers: { ...disabled, chrome: wrapper } };
   const searchCache = join(cache, "search");
   await fixture.configure(browserConfig);
   await Promise.all([
     writeBrowser(wrapper, respond),
-    writeFile(join(posts, "keep.md"), article("keep")),
-    writeFile(join(posts, "delete.md"), article("delete")),
-    writeFile(join(posts, "old-name.md"), article("rename")),
+    writeChat("keep", "keep"),
+    writeChat("delete", "delete"),
+    writeChat("old-name", "rename"),
   ]);
   let result = fixture.build();
   assert.equal(result.status, 0, result.stderr);
@@ -217,7 +213,7 @@ test("cache cleanup removes obsolete hashes from known browser directories only 
   for (const name of ["chromium", "firefox", "webkitgtk", "unknown"]) {
     const browserCache = join(searchCache, name);
     await mkdir(browserCache);
-    for (const id of ["keep", "delete", "old-name"]) await writeFile(join(browserCache, cacheName(id)), id);
+    for (const id of ["keep", "delete", "old-name"]) await writeFile(join(browserCache, cacheName("chatgpt/" + id)), id);
   }
   const chrome = join(searchCache, "chrome");
   const target = join(directory, "unrelated-target");
@@ -229,8 +225,9 @@ test("cache cleanup removes obsolete hashes from known browser directories only 
     mkdir(subdirectory),
     writeFile(join(chrome, "notes.json"), "notes"),
     writeFile(join(chrome, cacheName("temporary") + ".tmp"), "temporary"),
-    rm(join(posts, "delete.md")),
-    rename(join(posts, "old-name.md"), join(posts, "new-name.md")),
+    rm(join(chatgpt, "delete.json")),
+    rm(join(chatgpt, "old-name.json")),
+    writeChat("new-name", "rename"),
   ]);
 
   await writeBrowser(wrapper, "process.exit(42);");
@@ -239,7 +236,7 @@ test("cache cleanup removes obsolete hashes from known browser directories only 
   assert.match(result.stderr, /exit code 42/);
   assert.equal(await readFile(join(output, "search/manifest.json"), "utf8"), published);
   for (const name of ["chrome", "chromium", "firefox", "webkitgtk"]) {
-    for (const id of ["delete", "old-name"]) assert.ok(await readFile(join(searchCache, name, cacheName(id)), "utf8"));
+    for (const id of ["delete", "old-name"]) assert.ok(await readFile(join(searchCache, name, cacheName("chatgpt/" + id)), "utf8"));
   }
   assert.doesNotMatch(result.stdout, /Search cache cleanup/);
 
@@ -249,29 +246,29 @@ test("cache cleanup removes obsolete hashes from known browser directories only 
   assert.match(result.stdout, /1 cached, 1 to segment/);
   assert.match(result.stdout, /deleted 8 obsolete file/);
   assert.deepEqual((await readdir(chrome)).sort(),
-    [cacheName("keep"), cacheName("new-name"), cacheName("linked"), cacheName("directory"),
+    [cacheName("chatgpt/keep"), cacheName("chatgpt/new-name"), cacheName("linked"), cacheName("directory"),
       "notes.json", cacheName("temporary") + ".tmp"].sort());
   assert.ok((await lstat(link)).isSymbolicLink());
   assert.ok((await lstat(subdirectory)).isDirectory());
   assert.equal(await readFile(target, "utf8"), "target");
   for (const name of ["chromium", "firefox", "webkitgtk"]) {
-    assert.deepEqual(await readdir(join(searchCache, name)), [cacheName("keep")]);
-    assert.equal(await readFile(join(searchCache, name, cacheName("keep")), "utf8"), "keep");
+    assert.deepEqual(await readdir(join(searchCache, name)), [cacheName("chatgpt/keep")]);
+    assert.equal(await readFile(join(searchCache, name, cacheName("chatgpt/keep")), "utf8"), "keep");
   }
   assert.equal((await readdir(join(searchCache, "unknown"))).length, 3);
 });
 
 test("disabling the search cache bypasses reads, writes and cleanup even during a forced refresh", { timeout: 60_000 }, async (t) => {
   const fixture = await createBuildFixture(t);
-  const { directory, posts, cache } = fixture;
+  const { directory, chatgpt, writeChat, cache } = fixture;
   const wrapper = join(directory, "browser");
   const searchCache = join(cache, "search");
   const chrome = join(searchCache, "chrome");
   const browserConfig = { ...config, browsers: { ...disabled, chrome: wrapper } };
   await Promise.all([
     writeBrowser(wrapper, respond),
-    writeFile(join(posts, "keep.md"), article("keep")),
-    writeFile(join(posts, "delete.md"), article("delete")),
+    writeChat("keep", "keep"),
+    writeChat("delete", "delete"),
   ]);
 
   function build(cached: number, pending: number, args: string[] = [], clean = false) {
@@ -305,14 +302,14 @@ test("disabling the search cache bypasses reads, writes and cleanup even during 
   await fixture.configure({ ...browserConfig, cache: false });
   build(0, 2);
   build(0, 2);
-  await rm(join(posts, "delete.md"));
+  await rm(join(chatgpt, "delete.json"));
   build(0, 1);
   build(0, 1, ["--refresh-search-cache"]);
   assert.deepEqual(await snapshot(), before);
 
   await fixture.configure(browserConfig);
   build(1, 0, [], true);
-  assert.deepEqual(await snapshot(), before.filter(({ file }) => file === cacheName("keep")));
+  assert.deepEqual(await snapshot(), before.filter(({ file }) => file === cacheName("chatgpt/keep")));
 });
 
 test("batch transfers count UTF-8 JSON bytes and isolate oversized articles", { timeout: 30_000 }, async (t) => {

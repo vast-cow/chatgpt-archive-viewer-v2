@@ -1,3 +1,5 @@
+import type { Source } from "../archive/types.ts";
+
 export interface SearchDocument {
   id: string;
   title: string;
@@ -21,6 +23,15 @@ export interface DisplayDocument {
   description: string;
   published: string;
   url: string;
+}
+
+export interface ListDocument extends DisplayDocument {
+  source: Source;
+  messageCount: number;
+  models: string[];
+  archived: boolean;
+  starred: boolean;
+  untitled?: boolean;
 }
 
 export const searchManifestVersion = 1;

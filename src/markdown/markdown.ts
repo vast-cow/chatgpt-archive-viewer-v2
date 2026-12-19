@@ -6,7 +6,6 @@ import remarkParse from "remark-parse";
 import remarkGfm from "remark-gfm";
 import remarkRehype from "remark-rehype";
 import rehypeStringify from "rehype-stringify";
-import type { Post } from "../build/posts.ts";
 import { english } from "../client/labels.ts";
 import type { SearchDocument } from "../search/types.ts";
 import { escapeHtml } from "../templates/html.ts";
@@ -16,22 +15,19 @@ import { blogSyntax, normalizeTree } from "./syntax.ts";
 const parser = unified().use(remarkParse).use(remarkGfm).use(blogSyntax).freeze();
 const titleParser = unified().use(remarkParse).freeze();
 
-export interface Heading {
-  depth: 2 | 3;
+export interface MarkdownSource {
   id: string;
-  label: string;
+  filename: string;
+  body: string;
 }
 
-export interface ParsedArticle {
-  post: Post;
+export interface ParsedMarkdown {
+  source: MarkdownSource;
   tree: Root;
-  headings: Heading[];
-  search: SearchDocument;
-  title: string;
-  titleHtml: string;
+  search: Pick<SearchDocument, "headings" | "body" | "code">;
 }
 
-export interface RenderedArticle {
+export interface RenderedMarkdown {
   html: string;
   hasMath: boolean;
 }
@@ -67,28 +63,27 @@ function plainText(node: Nodes, includeMath = false): string {
   return "";
 }
 
-function reportFence(post: Post, node: Extract<Nodes, { type: "code" }>, lines: string[], warn: (message: string) => void) {
+function reportFence(filename: string, node: Extract<Nodes, { type: "code" }>, lines: string[], warn: (message: string) => void) {
   if (!node.position) return;
   const { start, end } = node.position;
-  const opening = /^(`{3,}|~{3,})/.exec(lines[start.line - 1].slice(start.column - 1))?.[1];
+  const opening = /^(`{3,}|~{3,})/.exec((lines[start.line - 1] ?? "").slice(start.column - 1))?.[1];
   if (!opening) return;
-  const closing = /^\s*(?:>\s*)*(`{3,}|~{3,})[ \t]*$/.exec(lines[end.line - 1])?.[1];
+  const closing = /^\s*(?:>\s*)*(`{3,}|~{3,})[ \t]*$/.exec(lines[end.line - 1] ?? "")?.[1];
   const closed = start.line < end.line && closing?.[0] === opening[0] && closing.length >= opening.length;
 
   for (let line = start.line + 1; line <= end.line; line++) {
-    const candidate = /^\s*(?:>\s*)*(`{3,}|~{3,})[^\S\r\n]*$/.exec(lines[line - 1])?.[1];
+    const candidate = /^\s*(?:>\s*)*(`{3,}|~{3,})[^\S\r\n]*$/.exec(lines[line - 1] ?? "")?.[1];
     if (candidate && (candidate[0] !== opening[0] || candidate.length < opening.length)) {
-      warn(`${post.filename}:${line + post.bodyLineOffset}: mismatched closing code fence (opened at line ${start.line + post.bodyLineOffset})`);
+      warn(`${filename}:${line}: mismatched closing code fence (opened at line ${start.line})`);
     }
   }
-  if (!closed) warn(`${post.filename}:${start.line + post.bodyLineOffset}: unclosed code fence`);
+  if (!closed) warn(`${filename}:${start.line}: unclosed code fence`);
 }
 
-export function parseArticle(post: Post, warn = console.warn): ParsedArticle {
-  const tree = parser.parse(post.body);
+export function parseMarkdown(source: MarkdownSource, warn = console.warn): ParsedMarkdown {
+  const tree = parser.parse(source.body);
   normalizeTree(tree);
-  const lines = post.body.split(/\r?\n/);
-  const headings: Heading[] = [];
+  const lines = source.body.split(/\r\n?|\n/);
   const headingSearch: string[] = [];
   const code: string[] = [];
   const anchors = new Set<string>();
@@ -100,39 +95,87 @@ export function parseArticle(post: Post, warn = console.warn): ParsedArticle {
       if (searchLabel) headingSearch.push(searchLabel);
       const slug = label.toLowerCase().replace(/[^\p{L}\p{M}\p{N}\s_-]/gu, "")
         .trim().replace(/\s+/g, "-") || "section";
-      let id = slug;
-      for (let count = 2; anchors.has(id); count++) id = `${slug}-${count}`;
+      let id = `${source.id}-heading-${slug}`;
+      for (let count = 2; anchors.has(id); count++) id = `${source.id}-heading-${slug}-${count}`;
       anchors.add(id);
       node.data = { ...node.data, hProperties: { id } };
-      if (node.depth === 2 || node.depth === 3) headings.push({ depth: node.depth, id, label });
     }
     if (node.type === "code") {
-      reportFence(post, node, lines, warn);
+      reportFence(source.filename, node, lines, warn);
       if (node.lang?.toLowerCase() !== "mermaid") code.push(node.value);
     }
   }
 
-  const title = titleText(post.title);
-  return {
-    post, tree, headings,
-    title: title.text,
-    titleHtml: title.html,
-    search: {
-      id: post.id, title: title.text, description: post.description,
-      headings: headingSearch.join("\n"), body: plainText(tree), code: code.join("\n"),
-    },
-  };
+  return { source, tree, search: { headings: headingSearch.join("\n"), body: plainText(tree), code: code.join("\n") } };
 }
 
-function prepareHtml(tree: HtmlRoot) {
+const archiveLink = /^(?:sandbox:\/|(?:sediment|file-service):\/\/)/i;
+
+function unavailableAssetName(url: string) {
+  const name = url.split(/[?#]/, 1)[0].split("/").at(-1) ?? "";
+  try { return decodeURIComponent(name); }
+  catch { return name; }
+}
+
+type LocalAttachment = (url: string) => { href: string; image: boolean; name: string } | undefined;
+
+function availability(key: "fileUnavailable" | "imageUnavailable"): Element {
+  return { type: "element", tagName: "span", properties: { dataI18n: key },
+    children: [{ type: "text", value: english[key] }] };
+}
+
+function plainLinkText(node: Element) {
+  return node.children.map((child) => child.type === "text" ? child.value : "").join("");
+}
+
+function prepareHtml(tree: HtmlRoot, scope: string, attachment?: LocalAttachment) {
   function process(parent: HtmlRoot | Element) {
     for (let index = 0; index < parent.children.length; index++) {
       const node = parent.children[index];
       if (node.type !== "element") continue;
-      const attribute = node.tagName === "a" ? "href" : node.tagName === "img" ? "src" : undefined;
-      if (attribute) {
-        const value = node.properties[attribute];
-        if (typeof value === "string" && !safeUrl(value)) delete node.properties[attribute];
+      const { properties } = node;
+      if (node.tagName === "a" && typeof properties.href === "string") {
+        const href = properties.href;
+        const local = attachment?.(href);
+        if (local) {
+          properties.href = local.href;
+          properties.download = local.name;
+        } else if (href.startsWith("#") && !href.startsWith(`#${scope}-`) &&
+            !Object.hasOwn(properties, "dataFootnoteRef") && !Object.hasOwn(properties, "dataFootnoteBackref")) {
+          properties.href = `#${scope}-heading-${href.slice(1)}`;
+        } else if (!safeUrl(href)) {
+          delete properties.href;
+          if (archiveLink.test(href)) {
+            node.tagName = "span";
+            const name = unavailableAssetName(href);
+            if (name && plainLinkText(node) !== name) node.children.push({ type: "text", value: ` (${name})` });
+            node.children.push({ type: "text", value: " · " }, availability("fileUnavailable"));
+          }
+        }
+      }
+      if (node.tagName === "img") {
+        const local = typeof properties.src === "string" ? attachment?.(properties.src) : undefined;
+        if (local?.image) {
+          properties.src = local.href;
+          properties.loading = "lazy";
+          properties.decoding = "async";
+        } else {
+          const alt = typeof properties.alt === "string" ? properties.alt : "";
+          const name = typeof properties.src === "string" && archiveLink.test(properties.src)
+            ? unavailableAssetName(properties.src) : "";
+          const text = name && name !== alt ? [alt, name].filter(Boolean).join(" · ") : alt;
+          parent.children[index] = {
+            type: "element", tagName: "span", properties: { className: ["unavailable-image"] },
+            children: [{ type: "text", value: text ? `${text} · ` : "" }, availability("imageUnavailable")],
+          };
+        }
+      }
+      if (properties.id === "footnote-label") properties.id = `${scope}-footnote-label`;
+      if (Array.isArray(properties.ariaDescribedBy)) {
+        properties.ariaDescribedBy = properties.ariaDescribedBy.map((id) =>
+          id === "footnote-label" ? `${scope}-footnote-label` : id);
+      } else if (properties.ariaDescribedBy === "footnote-label") {
+        properties.ariaDescribedBy = [`${scope}-footnote-label`];
       }
       if (Object.hasOwn(node.properties, "dataFootnoteBackref") && typeof node.properties.ariaLabel === "string") {
         const reference = node.properties.ariaLabel;
@@ -160,21 +203,23 @@ function safeUrl(value: string): boolean {
 
 const wrap = (className: string, html: string) => `<div class="${className}">${html}</div>`;
 
-export async function renderArticle(article: ParsedArticle, renderers: Renderers, warn = console.warn): Promise<RenderedArticle> {
-  const { post, tree } = article;
+export async function renderMarkdown(
+  markdown: ParsedMarkdown, renderers: Renderers, warn = console.warn, attachment?: LocalAttachment,
+): Promise<RenderedMarkdown> {
+  const { source: { id, filename }, tree } = markdown;
   const rendered = new Map<Nodes, { html: string; hasMath?: boolean }>();
   let diagram = 0;
   let hasMath = false;
 
   for (const node of walk(tree)) {
     if (node.type !== "blogMath" && node.type !== "code") continue;
-    const line = (node.position?.start.line ?? 1) + post.bodyLineOffset;
+    const line = (node.position?.start.line ?? 1);
     try {
       let html: string;
       if (node.type === "blogMath") {
         html = await renderers.math(node.value.trim(), node.display);
       } else if (node.lang?.toLowerCase() === "mermaid") {
-        const svg = await renderers.diagram(node.value, `mermaid-diagram-${++diagram}`);
+        const svg = await renderers.diagram(node.value, `${id}-diagram-${++diagram}`);
         html = `<figure class="diagram"><div class="diagram-scroll" tabindex="0">${svg}</div>
 <button type="button" class="js-only diagram-zoom" data-i18n="zoomDiagram">Zoom diagram</button>
 <details><summary data-i18n="diagramSource">Diagram source</summary><pre><code>${escapeHtml(node.value)}</code></pre></details></figure>`;
@@ -184,7 +229,7 @@ export async function renderArticle(article: ParsedArticle, renderers: Renderers
       }
       rendered.set(node, { html, hasMath: node.type === "blogMath" });
     } catch (error) {
-      warn(`${post.filename}:${line}: ${error instanceof Error ? error.message : String(error)}`);
+      warn(`${filename}:${line}: ${error instanceof Error ? error.message : String(error)}`);
       const escaped = escapeHtml(node.value);
       rendered.set(node, { html: node.type === "blogMath" ? `<code>${escaped}</code>` : `<pre><code>${escaped}</code></pre>` });
     }
@@ -197,6 +242,7 @@ export async function renderArticle(article: ParsedArticle, renderers: Renderers
   };
   const processor = unified()
     .use(remarkRehype, {
+      clobberPrefix: `${id}-`,
       footnoteLabel: english.footnotes,
       footnoteLabelProperties: { className: ["sr-only"], "data-i18n": "footnotes" },
       // Pass the reference number to prepareHtml for the default label and client translation.
@@ -216,7 +262,7 @@ export async function renderArticle(article: ParsedArticle, renderers: Renderers
         }),
       },
     })
-    .use(() => prepareHtml)
+    .use(() => (root: HtmlRoot) => prepareHtml(root, id, attachment))
     .use(rehypeStringify, { allowDangerousHtml: true });
   return { html: processor.stringify(await processor.run(tree)), hasMath };
 }

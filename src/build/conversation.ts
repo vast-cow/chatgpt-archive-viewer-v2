@@ -1,0 +1,192 @@
+import { site } from "../../site.config.ts";
+import { pathSegment } from "../archive/types.ts";
+import type { Attachment, CodeExcerpt, Conversation, Message, PullRequest } from "../archive/types.ts";
+import { english } from "../client/labels.ts";
+import { parseMarkdown, renderMarkdown, titleText } from "../markdown/markdown.ts";
+import type { Renderers } from "../markdown/renderers.ts";
+import type { ListDocument, SearchDocument } from "../search/types.ts";
+import { escapeHtml as h } from "../templates/html.ts";
+import { date, label, layout, publicPath, sidebar, sourceName } from "../templates/pages.ts";
+import type { PublishedAttachment } from "./attachments.ts";
+
+type PublishAttachment = (attachment: Attachment) => Promise<PublishedAttachment>;
+
+export function conversationPath({ source, id }: Pick<Conversation, "source" | "id">) {
+  return `/${source}/${pathSegment(id)}.html`;
+}
+
+function preview(value: string) {
+  const text = value.replace(/\s+/g, " ").trim();
+  const chars = Array.from(text.slice(0, 360));
+  return chars.length > 160 ? chars.slice(0, 159).join("") + "…" : text;
+}
+
+function references(message: Message, id: string) {
+  if (!message.references?.length) return "";
+  const items = message.references.map(({ label: text, url }, index) =>
+    `<li id="${id}-reference-${index + 1}">${url ? `<a href="${h(url)}" rel="noreferrer">${h(text)}</a>` : h(text)}</li>`).join("");
+  return `<details class="references"><summary>${label("references")}</summary><ol>${items}</ol></details>`;
+}
+
+function attachmentItems(items: PublishedAttachment[], base: URL) {
+  if (!items.length) return "";
+  return `<ul class="message-attachments">${items.map(({ name, file, image }) => {
+    if (!file) return `<li>${h(name)} · ${label(name === "Image" ? "imageUnavailable" : "fileUnavailable")}</li>`;
+    const url = h(publicPath(base, "/attachments/" + file));
+    const img = image ? `<img src="${url}" alt="${h(name)}" loading="lazy" decoding="async">` : "";
+    return `<li><a href="${url}" download="${h(name)}">${img}<span>${h(name)}</span></a></li>`;
+  }).join("")}</ul>`;
+}
+
+export async function renderConversation(
+  conversation: Conversation, base: URL, renderers: Renderers, publish: PublishAttachment, warn: (message: string) => void,
+) {
+  const url = publicPath(base, conversationPath(conversation));
+  const title = titleText(conversation.title || english.untitled);
+  const titleHtml = conversation.title ? title.html : label("untitled");
+  const selected = new Set(conversation.selected);
+  const attached = new Map<string, PublishedAttachment[]>();
+  const byName = new Map<string, PublishedAttachment | null>();
+  const byArchivePath = new Map<string, PublishedAttachment>();
+  for (const message of conversation.messages) {
+    const entries: PublishedAttachment[] = [];
+    for (const attachment of message.attachments) {
+      const item = await publish(attachment);
+      entries.push(item);
+      if (!item.file) continue;
+      if (attachment.path) byArchivePath.set(attachment.path, item);
+      const match = byName.get(item.name);
+      if (match === undefined) byName.set(item.name, item);
+      else if (match && match.file !== item.file) byName.set(item.name, null);
+    }
+    attached.set(message.id, entries);
+  }
+
+  const body: string[] = [], headings: string[] = [], code: string[] = [];
+  const fragments: string[] = [];
+  const firstQuestions: { id: string; text: string; hidden: boolean }[] = [];
+  const models = new Set<string>();
+  let opening: string | undefined;
+  let hasMath = false;
+  let firstDate: string | undefined;
+  let lastDate: string | undefined;
+
+  async function renderCode(excerpt: CodeExcerpt) {
+    let html: string;
+    try {
+      html = await renderers.code(excerpt.text, excerpt.language);
+    } catch (error) {
+      warn(`${url}: ${error instanceof Error ? error.message : String(error)}`);
+      html = `<pre><code>${h(excerpt.text)}</code></pre>`;
+    }
+    return `<details class="excerpt"><summary>${h(excerpt.label)}</summary>
+      <div class="code-block"><button type="button" class="js-only copy-code" data-i18n="copyCode">${english.copyCode}</button>${html}</div></details>`;
+  }
+
+  for (const message of conversation.messages) {
+    const id = "message-" + message.id;
+    const inSearch = selected.has(message.id);
+    const attachments = attached.get(message.id)!;
+    const localAttachment = (href: string) => {
+      if (!/^sandbox:\/(?:\/)?|^(?:sediment|file-service):\/\//i.test(href)) return;
+      let name: string;
+      try { name = decodeURIComponent(href.split(/[?#]/, 1)[0].split("/").at(-1)!); }
+      catch { return; }
+      const local = attachments.find((item) => item.name === name && item.file);
+      const file = local ?? byArchivePath.get(name) ?? byArchivePath.get(name + ".dat") ?? byName.get(name);
+      return file?.file ? { href: publicPath(base, "/attachments/" + file.file), image: Boolean(file.image), name: file.name } : undefined;
+    };
+    async function markdown(source: string, scope: string) {
+      if (!source) return { html: "", text: "" };
+      const parsed = parseMarkdown({ id: scope, filename: url + "#" + id, body: source }, warn);
+      const rendered = await renderMarkdown(parsed, renderers, warn, localAttachment);
+      hasMath ||= rendered.hasMath;
+      if (inSearch) {
+        body.push(parsed.search.body);
+        headings.push(parsed.search.headings);
+        code.push(parsed.search.code);
+      }
+      return { html: rendered.html, text: parsed.search.body };
+    }
+
+    const content = await markdown(message.markdown, id);
+    if (message.role === "user") {
+      const text = preview(content.text);
+      firstQuestions.push({ id: message.id, text, hidden: !inSearch });
+      if (inSearch && opening === undefined) opening = text;
+    }
+    if (inSearch) {
+      if (message.model) models.add(message.model);
+      if (message.date) {
+        firstDate ??= message.date;
+        lastDate = message.date;
+      }
+    }
+    const excerpts: string[] = [];
+    for (const excerpt of message.excerpts ?? []) {
+      excerpts.push(await renderCode(excerpt));
+      if (inSearch) code.push(excerpt.text);
+    }
+    const pulls: string[] = [];
+    for (const [index, pr] of (message.pulls ?? []).entries()) {
+      const description = await markdown(pr.description, `${id}-pr-${index + 1}`);
+      if (inSearch && pr.title) headings.push(pr.title);
+      const diff = pr.diff ? await renderCode(pr.diff) : `<p class="muted">${label("diffUnavailable")}</p>`;
+      if (inSearch && pr.diff) code.push(pr.diff.text);
+      pulls.push(pullRequest(pr, description.html, diff));
+    }
+    const messageDate = date(message.date, true);
+    const copy = `<template class="message-source">${h(message.markdown)}</template>`;
+    fragments.push(`<article class="message message-${message.role}" id="${id}" data-message="${h(message.id)}"
+      data-parent="${h(message.parent ?? "")}"${inSearch ? "" : " hidden"}>
+      <header class="message-header">
+        <span class="message-role">${label(message.role)}</span>
+        ${message.model ? `<span class="message-model">${h(message.model)}</span>` : ""}
+        ${message.status ? `<span class="turn-status turn-${message.status}">${label(message.status)}</span>` : ""}
+        ${messageDate}
+        <div class="message-actions"><a href="#${id}" data-i18n="permalink">${english.permalink}</a>
+          ${message.markdown ? `<button type="button" class="js-only copy-message" data-i18n="copyMessage">${english.copyMessage}</button>` : ""}</div>
+      </header>
+      <div class="prose">${content.html}${attachmentItems(attachments, base)}${excerpts.join("")}${pulls.join("")}${references(message, id)}</div>${copy}
+    </article>`);
+  }
+  const options = conversation.alternatives.map((id, index) => {
+    const question = firstQuestions.find((entry) => entry.id === id);
+    const endpoint = conversation.messages.find((entry) => entry.id === id);
+    const text = question?.text || (endpoint ? preview(endpoint.markdown) : "");
+    return `<option value="${h(id)}" data-alternate="${index + 1}">${english.alternatePath} ${index + 1}${text ? " · " + h(text) : ""}</option>`;
+  }).join("");
+  const branches = options ? `<label class="branch-select js-only">${label("branch")}
+    <select id="branch-select"><option value="${h(conversation.selected.at(-1) ?? "")}" data-i18n="savedPath">${english.savedPath}</option>${options}</select></label>` : "";
+  const toc = `<details class="toc"${firstQuestions.some(({ hidden }) => !hidden) ? "" : " hidden"} id="questions">
+    <summary>${label("questions")}</summary><ol>${firstQuestions.map(({ id, text, hidden }) =>
+      `<li data-question="${h(id)}"${hidden ? " hidden" : ""}><a href="#message-${h(id)}"${text ? "" : ' data-i18n="noOpening"'}>${h(text || english.noOpening)}</a></li>`,
+    ).join("")}</ol></details>`;
+  const description = opening ?? "";
+  const published = conversation.updated ?? conversation.created ?? lastDate ?? firstDate ?? "";
+  const meta: ListDocument = {
+    id: `${conversation.source}/${conversation.id}`, source: conversation.source, title: title.text, description,
+    published, url, messageCount: conversation.selected.length, models: [...models],
+    archived: conversation.archived, starred: conversation.starred, untitled: !conversation.title || undefined,
+  };
+  const search: SearchDocument = { id: meta.id, title: meta.title, description, headings: headings.join("\n"),
+    body: body.join("\n"), code: code.join("\n") };
+  const content = `<div class="conversation">
+    <header class="conversation-header"><div class="conversation-meta">${sourceName(conversation.source)}
+      <span>·</span> ${published ? date(published) : label("dateUnavailable")} ${conversation.archived ? label("archived") : ""}
+      ${conversation.starred ? label("starred") : ""}</div><h1>${titleHtml}</h1>${branches}${toc}</header>
+    <p id="empty-path"${conversation.selected.length ? " hidden" : ""} data-i18n="noMessages">${english.noMessages}</p>
+    ${fragments.join("\n")}</div>`;
+  const html = layout(base, `${title.text} · ${site.title}`, sidebar(base, { current: meta.id, source: conversation.source }), content, hasMath);
+  return { html, meta, search, hasMath };
+}
+
+function pullRequest(pr: PullRequest, description: string, diff: string) {
+  function metric(value: number | undefined, name: "filesChanged" | "linesAdded" | "linesRemoved") {
+    return typeof value === "number" ? `<div><dt>${label(name)}</dt><dd>${value}</dd></div>` : "";
+  }
+  return `<section class="pull-request">
+    <h3>${pr.title ? h(pr.title) : label("pullRequest")}</h3>
+    <dl>${metric(pr.files, "filesChanged")}${metric(pr.added, "linesAdded")}${metric(pr.removed, "linesRemoved")}</dl>
+    ${description}${diff}</section>`;
+}

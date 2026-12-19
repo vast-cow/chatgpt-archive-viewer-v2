@@ -10,6 +10,7 @@ import type { WorkerRequest, WorkerResponse } from "./worker-protocol.ts";
 
 const orderKey = "blog-search-order";
 const workerTimeout = 15_000;
+const resultPageSize = 50;
 type FullTextState = "normal" | "unsupported" | "failed" | "reload";
 type SearchState = "loading" | "error" | "recent" | "searching" | "complete" | "title-only" | "reload";
 
@@ -28,6 +29,7 @@ export function setupSearch(dialog: HTMLDialogElement, translate: (label: Label)
   const code = dialog.querySelector<HTMLInputElement>("#search-code")!;
   const order = dialog.querySelector<HTMLSelectElement>("#search-order")!;
   const list = dialog.querySelector<HTMLOListElement>("#search-results")!;
+  const more = dialog.querySelector<HTMLButtonElement>("#search-more")!;
   const status = dialog.querySelector<HTMLElement>("#search-status")!;
   const limited = dialog.querySelector<HTMLElement>("#search-limited")!;
   const unavailable = dialog.querySelector<HTMLElement>("#search-unavailable")!;
@@ -51,6 +53,7 @@ export function setupSearch(dialog: HTMLDialogElement, translate: (label: Label)
   let searchStatus: { state: SearchState; count: number } = { state: "loading", count: 0 };
   let loadFailed = false;
   let selectedOrder = readOrder();
+  let resultLimit = resultPageSize;
   let results: { titles: DisplayDocument[]; hits: SearchHit[]; inputTerms: string[]; terms?: string[] } | undefined;
   order.value = selectedOrder;
   setFullTextState(fullTextState);
@@ -76,7 +79,7 @@ export function setupSearch(dialog: HTMLDialogElement, translate: (label: Label)
       case "loading": message = translate("loading"); break;
       case "error": message = translate("searchError"); break;
       case "reload": message = translate("searchReload"); break;
-      case "recent": message = translate("latestArticles"); break;
+      case "recent": message = translate("latestConversations"); break;
       case "searching": message = count ? translate("titleSearching").replace("{titles}", titles()) : translate("searching"); break;
       case "complete": message = count
         ? translate(count === 1 ? "resultCountOne" : "resultCount").replace("{count}", String(count))
@@ -94,7 +97,8 @@ export function setupSearch(dialog: HTMLDialogElement, translate: (label: Label)
   }
 
   function display(results: DisplayDocument[], terms: readonly string[] = []) {
-    list.replaceChildren(...results.map((post) => {
+    more.hidden = results.length <= resultLimit;
+    list.replaceChildren(...results.slice(0, resultLimit).map((post) => {
       const item = document.createElement("li");
       const link = document.createElement("a");
       link.href = post.url;
@@ -215,6 +219,7 @@ export function setupSearch(dialog: HTMLDialogElement, translate: (label: Label)
   function handleInput() {
     const id = cancelInput();
     if (!dialog.open || composing || !data) return;
+    resultLimit = resultPageSize;
     const { documents, manifest } = data;
     const raw = query.value.trim();
     if (!raw) {
@@ -297,6 +302,12 @@ export function setupSearch(dialog: HTMLDialogElement, translate: (label: Label)
       // The current page can still use the chosen order.
     }
     displayOrderedResults();
+  });
+  more.addEventListener("click", () => {
+    const first = list.children.length;
+    resultLimit += resultPageSize;
+    displayOrderedResults();
+    list.children[first]?.querySelector("a")?.focus();
   });
   retry.addEventListener("click", () => {
     if (loadFailed || fullTextState === "failed") void refresh();

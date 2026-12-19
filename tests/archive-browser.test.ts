@@ -1,0 +1,271 @@
+import assert from "node:assert/strict";
+import { once } from "node:events";
+import { readFile, readdir, writeFile } from "node:fs/promises";
+import { createServer } from "node:http";
+import { extname, join } from "node:path";
+import { test } from "node:test";
+import { search } from "../site.config.ts";
+import { findBrowsers, withBrowser } from "../src/search/browsers.ts";
+import { chatRecord, createBuildFixture } from "./build-fixture.ts";
+
+async function exerciseArchive() {
+  function check(condition: unknown, description: string) {
+    if (!condition) throw new Error(description);
+  }
+  async function waitFor(condition: () => unknown, description: string) {
+    const deadline = Date.now() + 8000;
+    while (!condition()) {
+      if (Date.now() >= deadline) throw new Error(description);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+  }
+  const frame = document.querySelector<HTMLIFrameElement>("#conversation")!;
+  const doc = frame.contentDocument!;
+  const get = <T extends HTMLElement>(selector: string) => doc.querySelector<T>(selector)!;
+  const branch = get<HTMLSelectElement>("#branch-select");
+  const event = (name: string) => new Event(name, { bubbles: true });
+  const visible = () => [...doc.querySelectorAll<HTMLElement>("[data-message]:not([hidden])")]
+    .map(({ dataset }) => dataset.message).join(" ");
+  check(visible() === "user assistant", "Saved branch did not open");
+  branch.value = "later";
+  branch.dispatchEvent(event("change"));
+  check(visible() === "user assistant later", "Descendant past saved endpoint was not restored");
+  branch.value = "edited";
+  branch.dispatchEvent(event("change"));
+  check(visible() === "edited" && !get<HTMLElement>('[data-question="edited"]').hidden, "Edited question failed");
+  frame.contentWindow!.location.hash = "message-assistant";
+  await waitFor(() => visible() === "user assistant", "Permalink did not reveal the saved path");
+
+  const zoom = get<HTMLButtonElement>(".diagram-zoom");
+  zoom.click();
+  const dialog = get<HTMLDialogElement>("#diagram-dialog");
+  check(dialog.open && dialog.querySelector(".diagram-full svg"), "Mermaid zoom did not open");
+  dialog.close();
+  await waitFor(() => Boolean(doc.querySelector(".diagram-scroll svg")), "Mermaid was not restored after closing");
+  check(Boolean(get("mjx-container[jax=CHTML]")) && Boolean(get(".table-scroll table")) && Boolean(get(".shiki")),
+    "Math, table, or code rendering missing");
+  const image = get<HTMLImageElement>(".message-attachments img");
+  image.scrollIntoView();
+  await waitFor(() => image.naturalWidth > 0, "Local attachment did not decode");
+  check(!doc.querySelector('img[src^="https:"]') && Boolean(get('.message-attachments a[download="example.html"]')),
+    "Attachment privacy rules not applied");
+  const copied: string[] = [];
+  Object.defineProperty(frame.contentWindow!.navigator, "clipboard", {
+    configurable: true, value: { async writeText(value: string) { copied.push(value); } },
+  });
+  get<HTMLButtonElement>(".copy-code").click();
+  get<HTMLButtonElement>("#message-user .copy-message").click();
+  await waitFor(() => copied.length === 2, "Copy buttons did not write to the clipboard");
+  check(copied[0].includes("snippetToken") && copied[1].includes("日本語"), `Clipboard contents are incorrect: ${JSON.stringify(copied)}`);
+
+  const language = get<HTMLSelectElement>("#ui-language");
+  language.value = "ja";
+  language.dispatchEvent(event("change"));
+  check(doc.documentElement.lang === "ja" && get("[data-i18n=questions]").textContent === "質問", "Japanese UI failed");
+  const theme = get<HTMLSelectElement>("#theme");
+  theme.value = "dark";
+  theme.dispatchEvent(event("change"));
+  check(doc.documentElement.dataset.theme === "dark", "Theme did not apply");
+
+  const sidebar = get<HTMLElement>("#archive-sidebar");
+  const toggle = get<HTMLButtonElement>("#sidebar-toggle");
+  const count = () => doc.querySelectorAll("#conversation-list li").length;
+  await waitFor(() => count() === 50, "First 50 conversations did not load");
+  check(frame.contentWindow!.getComputedStyle(sidebar).display === "none", "Mobile sidebar did not start collapsed");
+  toggle.click();
+  check(frame.contentWindow!.getComputedStyle(sidebar).display !== "none", "Mobile sidebar did not open");
+  get<HTMLButtonElement>("#load-more").click();
+  check(count() === 53, "Load more lost conversations");
+  get<HTMLAnchorElement>('a[data-source="codex"]').click();
+  check(count() === 1, "Codex source filter failed");
+  get<HTMLAnchorElement>('a[data-source="chatgpt"]').click();
+  const star = get<HTMLInputElement>("#filter-star");
+  star.checked = true;
+  star.dispatchEvent(event("change"));
+  check(count() === 1, "Star filter failed");
+  const year = get<HTMLSelectElement>("#filter-year");
+  year.value = "2023";
+  year.dispatchEvent(event("change"));
+  check(count() === 0, "Year filter was not combined with star");
+  year.value = "2026";
+  year.dispatchEvent(event("change"));
+  const month = get<HTMLSelectElement>("#filter-month");
+  month.value = "02";
+  month.dispatchEvent(event("change"));
+  check(count() === 0, "Month filter failed");
+  month.value = "01";
+  month.dispatchEvent(event("change"));
+  const model = get<HTMLSelectElement>("#filter-model");
+  model.value = "fixture-model";
+  model.dispatchEvent(event("change"));
+  const archived = get<HTMLSelectElement>("#filter-archive");
+  archived.value = "archived";
+  archived.dispatchEvent(event("change"));
+  check(count() === 1, "Model and archive filters failed");
+
+  const staticFrame = document.querySelector<HTMLIFrameElement>("#static")!;
+  check(staticFrame.contentDocument!.querySelectorAll("#conversation-list li").length === 50 &&
+    staticFrame.contentDocument!.querySelector('[rel="next"]')?.getAttribute("href") === "/list/all-2.html",
+    "Pagination failed with JavaScript disabled");
+  const codex = document.querySelector<HTMLIFrameElement>("#codex")!.contentDocument!;
+  check(Boolean(codex.querySelector(".turn-completed")) && Boolean(codex.querySelector(".turn-interrupted")) &&
+    Boolean(codex.querySelector(".turn-failed")) && Boolean(codex.querySelector(".excerpt code")) &&
+    Boolean(codex.querySelector("[data-i18n=diffUnavailable]")) &&
+    Boolean(codex.querySelector("[data-i18n=imageUnavailable]")), "Codex status, excerpt, or missing assets failed");
+
+  const searchOpen = get<HTMLButtonElement>("#search-open");
+  searchOpen.click();
+  const query = get<HTMLInputElement>("#search-query");
+  const code = get<HTMLInputElement>("#search-code");
+  const state = () => get<HTMLElement>("#search-status").dataset.state;
+  async function searchFor(value: string, withCode: boolean, expected: string[]) {
+    code.checked = withCode;
+    query.value = value;
+    query.dispatchEvent(event("input"));
+    await waitFor(() => state() === "complete", `Search did not complete for ${value}`);
+    const urls = [...doc.querySelectorAll("#search-results a")].map((link) => link.getAttribute("href"));
+    check(JSON.stringify(urls) === JSON.stringify(expected), `Unexpected results for ${value}: ${urls}`);
+  }
+  await waitFor(() => state() === "recent", "Search UI did not load");
+  await searchFor("日本語 responseword", false, ["/chatgpt/branch.html"]);
+  await searchFor("afterendpointtoken", false, []);
+  await searchFor("snippetToken", false, []);
+  await searchFor("snippetToken", true, ["/chatgpt/branch.html"]);
+  await searchFor("excerptneedle", true, ["/codex/task.html"]);
+  await searchFor("diffneedle", true, ["/codex/task.html"]);
+  code.checked = false;
+  query.value = "Archived example";
+  query.dispatchEvent(event("input"));
+  await waitFor(() => state() === "complete", "Broad search did not complete");
+  check(doc.querySelectorAll("#search-results li").length === 50, "Broad search did not paginate");
+  get<HTMLButtonElement>("#search-more").click();
+  check(doc.querySelectorAll("#search-results li").length === 52, "Search load more lost results");
+}
+
+const media: Record<string, string> = {
+  ".js": "text/javascript", ".css": "text/css", ".html": "text/html", ".json": "application/json",
+  ".png": "image/png", ".woff2": "font/woff2",
+};
+
+test("archive browsing and search work in each configured browser", { timeout: 120_000 }, async (t) => {
+  const fixture = await createBuildFixture(t);
+  const record = chatRecord("branch", "Fixture conversation", "日本語の質問", [
+    "responseword citeturn0search0", "", "## Heading", "", "Inline \\(x^2\\)", "",
+    "| A | B |", "| --- | --- |", "| 1 | 2 |", "", "~~~js", "const snippetToken = 1;", "~~~", "",
+    "~~~mermaid", "flowchart TD", "A --> B", "~~~", "", "![external](https://example.invalid/external.png)", "",
+    "First note[^same].", "", "[^same]: Note text.", "", "[Download](sandbox:/mnt/data/missing.csv)",
+  ].join("\n"));
+  const branch = {
+    ...record, is_archived: true, is_starred: true, default_model_slug: "fixture-model",
+    mapping: {
+      ...record.mapping,
+      user: { ...record.mapping.user, message: { ...record.mapping.user.message, metadata: {
+        attachments: [{ id: "file-image" }, { library_file_id: "library-html" }],
+      } } },
+      assistant: { ...record.mapping.assistant, message: { ...record.mapping.assistant!.message, metadata: {
+        content_references: [{ type: "grouped_webpages", items: [{ refs: ["turn0search0"], url: "https://example.org", title: "Example" }] }],
+      } } },
+      later: { parent: "assistant", message: { author: { role: "user" },
+        content: { content_type: "text", parts: ["afterendpointtoken"] } } },
+      edited: { ...record.mapping.user, message: { ...record.mapping.user.message,
+        content: { content_type: "text", parts: ["Edited question[^same].\n\n[^same]: Other note."] } } },
+    },
+  };
+  await Promise.all([
+    fixture.attachment("file-image.dat", Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+Wfp8AAAAASUVORK5CYII=", "base64")),
+    fixture.attachment("file-html.dat", "<!doctype html><title>Download only</title>"),
+    fixture.attachment("file-unused.dat", "Unreferenced file"),
+    fixture.attachment("conversation_asset_file_names.json", JSON.stringify({ "file-image.dat": "pixel.png" })),
+    fixture.attachment("library_files.json", JSON.stringify([{
+      id: "library-html", file_id: "file-html", file_name: "example.html",
+      origination_thread_id: "branch", origination_message_id: "user",
+    }])),
+    writeFile(join(fixture.chatgpt, "sample.json"), JSON.stringify([branch, ...Array.from({ length: 52 }, (_, index) =>
+      chatRecord(`archive-${index}`, `Archived example ${index}`, "Test", undefined, 1700000000 - index))])),
+    writeFile(join(fixture.codex, "sample.json"), JSON.stringify([{
+      id: "task", title: "Codex example", turns: [
+        { id: "u1", role: "user", input_items: [{ type: "message", content: [{ content_type: "text", text: "Question" }] }] },
+        { id: "a1", role: "assistant", turn_status: "TaskTurnStatusEnum.COMPLETED", output_items: [
+          { type: "message", content: [{ content_type: "text", text: "Answer" },
+            { content_type: "repo_file_citation", path: "src/example.ts", line_range_start: 2, line_range_end: 2 }] },
+          { type: "partial_repo_snapshot", files: [{ path: "src/example.ts", line_range_contents: [
+            { line_range_start: 1, line_range_end: 3, content: ["unrelated top", "const excerptneedle = 1;", "unrelated bottom"] },
+          ] }] },
+          { type: "pr", pr_title: "Example PR", pr_message: "Summary", output_diff: {
+            files_modified: 1, lines_added: 1, lines_removed: 2, diff: "-before\n+diffneedle",
+          } },
+        ] },
+        { id: "a2", role: "assistant", turn_status: "TaskTurnStatusEnum.CANCELLED", output_items: [
+          { type: "follow_up_diff", output_diff: { files_modified: 1 } },
+        ] },
+        { id: "a3", role: "assistant", turn_status: "TaskTurnStatusEnum.FAILED", output_items: [
+          { type: "image_asset_pointer", asset_pointer: "sediment://file-missing" },
+        ] },
+      ],
+    }])),
+  ]);
+  const built = fixture.build();
+  assert.equal(built.status, 0, built.stdout + built.stderr);
+  const published = await readFile(join(fixture.output, "search/manifest.json"), "utf8");
+  await writeFile(join(fixture.chatgpt, "broken.json"), "{");
+  const broken = fixture.build();
+  assert.equal(broken.status, 1);
+  assert.match(broken.stderr, /Could not read archive JSON/);
+  assert.equal(await readFile(join(fixture.output, "search/manifest.json"), "utf8"), published);
+  const attachmentFiles = await readdir(join(fixture.output, "attachments"));
+  assert.equal(attachmentFiles.length, 2);
+  assert.ok(attachmentFiles.some((file) => file.endsWith(".bin")));
+  const chatHtml = await readFile(join(fixture.output, "chatgpt/branch.html"), "utf8");
+  assert.match(chatHtml, /href="#message-assistant-reference-1"/);
+  assert.match(chatHtml, /href="https:\/\/example.org\/"/);
+  assert.match(chatHtml, /missing\.csv.*data-i18n="fileUnavailable"/);
+  const ids = [...chatHtml.matchAll(/\sid="([^"]+)"/g)].map((match) => match[1]);
+  assert.equal(new Set(ids).size, ids.length);
+  const codexHtml = await readFile(join(fixture.output, "codex/task.html"), "utf8");
+  assert.doesNotMatch(codexHtml, /unrelated top|unrelated bottom/);
+  assert.match(codexHtml, /src\/example.ts:L2/);
+
+  const browsers = await findBrowsers(search);
+  await Promise.all(browsers.map(async (browser) => {
+    let resolve!: () => void;
+    let reject!: (error: Error) => void;
+    const promise = new Promise<void>((done, fail) => { resolve = done; reject = fail; });
+    const server = createServer(async (request, response) => {
+      const url = request.url ?? "/";
+      if (url === "/") {
+        response.writeHead(200, { "Content-Type": "text/html" }).end(`<!doctype html><meta charset="utf-8">
+          <iframe id="conversation" src="/chatgpt/branch.html" width="420" height="720"></iframe>
+          <iframe id="static" sandbox="allow-same-origin" src="/index.html"></iframe>
+          <iframe id="codex" src="/codex/task.html"></iframe><script src="/test.js"></script>`);
+      } else if (url === "/test.js") {
+        response.writeHead(200, { "Content-Type": "text/javascript; charset=utf-8" }).end(`addEventListener("load", async () => {
+          try { await (${exerciseArchive})(); await fetch("/result", { method: "POST", body: "ok" }); }
+          catch (error) { await fetch("/result", { method: "POST", body: String(error) }); }
+        });`);
+      } else if (url === "/result") {
+        let result = "";
+        for await (const chunk of request) result += chunk.toString();
+        response.writeHead(204).end();
+        if (result === "ok") resolve();
+        else reject(new Error(result));
+      } else {
+        try {
+          const content = await readFile(join(fixture.output, url));
+          response.writeHead(200, { "Content-Type": media[extname(url)] ?? "application/octet-stream" }).end(content);
+        } catch {
+          response.writeHead(404).end();
+        }
+      }
+    });
+    try {
+      await once(server.listen(0, "127.0.0.1"), "listening");
+      const { port } = server.address() as { port: number };
+      await withBrowser(browser, join(fixture.work, browser.name), search.timeout,
+        new AbortController().signal, ({ visit }) => visit(`http://127.0.0.1:${port}/`, promise));
+    } finally {
+      const closed = new Promise<void>((done) => server.close(() => done()));
+      server.closeAllConnections();
+      await closed;
+    }
+  }));
+});

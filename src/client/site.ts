@@ -1,3 +1,5 @@
+import { setupSidebar } from "./sidebar.ts";
+import { setupBranches } from "./branches.ts";
 import { english, japanese } from "./labels.ts";
 import type { Label } from "./labels.ts";
 
@@ -27,6 +29,10 @@ function setLanguage(value: string) {
     const text = translate(element.dataset.i18nAria as Label);
     const reference = element.dataset.i18nReference;
     element.setAttribute("aria-label", reference ? text.replace("{reference}", reference) : text);
+  }
+  for (const option of document.querySelectorAll<HTMLOptionElement>("[data-alternate]")) {
+    const suffix = option.textContent.split(" · ").slice(1).join(" · ");
+    option.textContent = `${translate("alternatePath")} ${option.dataset.alternate}${suffix ? " · " + suffix : ""}`;
   }
   document.dispatchEvent(new Event("interface-language"));
 }
@@ -88,15 +94,20 @@ document.addEventListener("click", async (event) => {
     diagramContent.scrollTo(0, 0);
     return;
   }
-  const button = event.target.closest<HTMLButtonElement>(".copy-code");
-  const code = button?.closest(".code-block")?.querySelector("code");
-  if (!button || !code) return;
+  const button = event.target.closest<HTMLButtonElement>(".copy-code, .copy-message");
+  if (!button) return;
+  const message = button.classList.contains("copy-message");
+  const copyLabel = message ? "copyMessage" : "copyCode";
+  const source = message
+    ? button.closest(".message")?.querySelector<HTMLTemplateElement>(".message-source")?.content
+    : button.closest(".code-block")?.querySelector("code");
+  if (!source) return;
   let label: Label = "copied";
   try {
-    if (navigator.clipboard) await navigator.clipboard.writeText(code.textContent);
+    if (navigator.clipboard) await navigator.clipboard.writeText(source.textContent);
     else {
       const field = document.createElement("textarea");
-      field.value = code.textContent;
+      field.value = source.textContent;
       field.className = "clipboard-field";
       document.body.append(field);
       field.select();
@@ -112,9 +123,24 @@ document.addEventListener("click", async (event) => {
   button.textContent = translate(label);
   button.dataset.i18n = label;
   copyTimers.set(button, setTimeout(() => {
-    button.textContent = translate("copyCode");
-    button.dataset.i18n = "copyCode";
+    button.textContent = translate(copyLabel);
+    button.dataset.i18n = copyLabel;
   }, 1700));
 });
 
+const theme = document.querySelector<HTMLSelectElement>("#theme")!;
+function setTheme(value: string) {
+  theme.value = ["light", "dark"].includes(value) ? value : "system";
+  document.documentElement.dataset.theme = theme.value;
+}
+try { setTheme(localStorage.getItem("archive-theme") ?? "system"); }
+catch { setTheme("system"); }
+theme.addEventListener("change", () => {
+  setTheme(theme.value);
+  try { localStorage.setItem("archive-theme", theme.value); }
+  catch { /* The selected theme still applies to this page. */ }
+});
+
 document.documentElement.classList.add("js");
+setupBranches();
+void setupSidebar(translate);
