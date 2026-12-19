@@ -112,7 +112,97 @@ th { background: var(--wash); }
 .math-display { display: block; overflow-x: auto; }
 .math-display > mjx-container[display]:not([width="full"]) { width: max-content; min-width: 100%; }
 .diagram { margin: 1.4rem 0; }
-.diagram-scroll, .diagram-full { background: #fafaf8; color: #252b28; border: 1px solid var(--line); padding: .5rem; }
+.diagram-scroll, .diagram-full { background: var(--diagram-background, #fafaf8); color: var(--diagram-ink, #252b28); border: 1px solid var(--line); padding: .5rem; }
+@media (prefers-color-scheme: dark) {
+  :is(.diagram-scroll, .diagram-full):has(> svg[data-mermaid-palette="auto"]) {
+    --diagram-background: #13141f;
+    --diagram-ink: #e8e9f7;
+  }
+  :is(.diagram-scroll, .diagram-full):has(> svg[data-mermaid-palette="site"]) {
+    --diagram-background: #1b1b1a;
+    --diagram-ink: #a8afd5;
+  }
+  :is(.diagram-scroll, .diagram-full) > svg[data-mermaid-palette="site"] {
+    --mermaid-background: var(--diagram-background);
+    --mermaid-mainBkg: #1e1e27;
+    --mermaid-nodeBorder: #6f75e2;
+    --mermaid-primaryBorderColor: var(--mermaid-nodeBorder);
+    --mermaid-textColor: var(--diagram-ink);
+    --mermaid-primaryTextColor: var(--mermaid-textColor);
+    --mermaid-nodeTextColor: var(--mermaid-textColor);
+    --mermaid-titleColor: var(--mermaid-textColor);
+    --mermaid-lineColor: var(--mermaid-textColor);
+    --mermaid-signalColor: var(--mermaid-lineColor);
+    --mermaid-clusterBkg: #1b1b1c;
+    --mermaid-clusterBorder: #828190;
+    --mermaid-compositeBackground: var(--mermaid-clusterBkg);
+    --mermaid-compositeTitleBackground: var(--mermaid-clusterBkg);
+    --mermaid-altBackground: var(--mermaid-clusterBkg);
+    --mermaid-noteBkgColor: #241f00;
+    --mermaid-noteBorderColor: #9e8000;
+    --mermaid-noteTextColor: var(--mermaid-textColor);
+
+    /* OKLCH L' = 0.21 + 0.75 × (1 − L), with a 0.61 border floor. */
+    --mermaid-fill-0: #201a21;
+    --mermaid-border-0: #ba4ccb;
+    --mermaid-fill-1: #141d1b;
+    --mermaid-border-1: #009888;
+    --mermaid-fill-2: #201b14;
+    --mermaid-border-2: #c46600;
+    --mermaid-fill-3: #101e1f;
+    --mermaid-border-3: #0093a8;
+    --mermaid-fill-4: #151e18;
+    --mermaid-border-4: #009d4e;
+    --mermaid-fill-5: #1e1c25;
+    --mermaid-border-5: #896cd8;
+    --mermaid-fill-6: #231b1b;
+    --mermaid-border-6: #d45154;
+    --mermaid-fill-7: #1d1b0c;
+    --mermaid-border-7: #9e8000;
+    --mermaid-fill-8: #1c1f28;
+    --mermaid-border-8: #6d76e0;
+    --mermaid-fill-9: #191d0c;
+    --mermaid-border-9: #649400;
+    --mermaid-fill-10: #171d21;
+    --mermaid-border-10: #008fc1;
+    --mermaid-fill-11: #241b1c;
+    --mermaid-border-11: #d44e65;
+  }
+  svg.mermaid-pie[data-mermaid-palette="site"] {
+    --mermaid-pie1: var(--mermaid-fill-0);
+    --mermaid-pieStroke1: var(--mermaid-border-0);
+    --mermaid-pie2: var(--mermaid-fill-1);
+    --mermaid-pieStroke2: var(--mermaid-border-1);
+    --mermaid-pie3: var(--mermaid-fill-2);
+    --mermaid-pieStroke3: var(--mermaid-border-2);
+    --mermaid-pie4: var(--mermaid-fill-3);
+    --mermaid-pieStroke4: var(--mermaid-border-3);
+    --mermaid-pie5: var(--mermaid-fill-4);
+    --mermaid-pieStroke5: var(--mermaid-border-4);
+    --mermaid-pie6: var(--mermaid-fill-5);
+    --mermaid-pieStroke6: var(--mermaid-border-5);
+    --mermaid-pie7: var(--mermaid-fill-6);
+    --mermaid-pieStroke7: var(--mermaid-border-6);
+    --mermaid-pie8: var(--mermaid-fill-7);
+    --mermaid-pieStroke8: var(--mermaid-border-7);
+    --mermaid-pie9: var(--mermaid-fill-8);
+    --mermaid-pieStroke9: var(--mermaid-border-8);
+    --mermaid-pie10: var(--mermaid-fill-9);
+    --mermaid-pieStroke10: var(--mermaid-border-9);
+    --mermaid-pie11: var(--mermaid-fill-10);
+    --mermaid-pieStroke11: var(--mermaid-border-10);
+    --mermaid-pie12: var(--mermaid-fill-11);
+    --mermaid-pieStroke12: var(--mermaid-border-11);
+  }
+  svg.mermaid-gantt[data-mermaid-palette="site"] {
+    --mermaid-taskBkgColor: var(--mermaid-mainBkg);
+    --mermaid-activeTaskBkgColor: #2b2d49;
+    --mermaid-activeTaskBorderColor: var(--mermaid-lineColor);
+    --mermaid-doneTaskBkgColor: #303039;
+    --mermaid-doneTaskBorderColor: var(--mermaid-clusterBorder);
+    --mermaid-critBkgColor: #3f1d22;
+  }
+}
 .diagram-scroll svg { display: block; width: 100%; min-width: min(34rem, 100%); height: auto; }
 .diagram-full svg { display: block; width: var(--diagram-width, 100%); max-width: none !important; height: auto; }
 .diagram summary { cursor: pointer; color: var(--accent); }
