@@ -21,18 +21,16 @@ function searchDialog(base: URL) {
     <label><input id="search-code" type="checkbox"> ${label("includeCode")}</label>
     <label>${label("sortOrder")} <select id="search-order">${orders}</select></label>
   </div>
-  <div id="search-limited" role="status" hidden>
-    <div lang="en">This browser supports title search only.</div>
-    <div lang="ja">このブラウザーではタイトル検索のみ利用できます。</div>
-  </div>
-  <div id="search-unavailable" role="status" hidden>
-    <div lang="en">Full-text search is temporarily unavailable. You can still search conversation titles.</div>
-    <div lang="ja">全文検索は一時的に利用できません。記事のタイトルは引き続き検索できます。</div>
-  </div>
+  <div id="search-limited" role="status" data-i18n="searchLimited" hidden>${english.searchLimited}</div>
+  <div id="search-unavailable" role="status" data-i18n="searchUnavailable" hidden>${english.searchUnavailable}</div>
   <div id="search-status" role="status" aria-live="polite"></div>
   <button type="button" id="search-retry" data-i18n="retry" hidden>Retry</button>
+  <div id="search-page-count" class="page-count" role="status" hidden></div>
+  <nav id="search-pagination" data-i18n-aria="searchPagination" aria-label="Search results pages" hidden>
+    <button type="button" id="search-previous" data-i18n="searchPrevious" aria-controls="search-results">Previous</button>
+    <button type="button" id="search-next" data-i18n="searchNext" aria-controls="search-results">Next</button>
+  </nav>
   <ol id="search-results" class="search-results"></ol>
-  <button type="button" id="search-more" class="load-more" data-i18n="loadMore" hidden>${english.loadMore}</button>
 </dialog>`;
 }
 
@@ -44,7 +42,7 @@ export function layout(base: URL, title: string, sidebar: string, content: strin
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="robots" content="noindex, nofollow">
-<meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'">
 <meta name="referrer" content="no-referrer">
 <title>${h(title)}</title>
 <link rel="stylesheet" href="${path("/assets/site.css")}">${hasMath ? `
@@ -116,7 +114,7 @@ export function sidebar(base: URL, options: {
   const filter = (id: string, name: Label, first: Label) => `<label>${label(name)}
     <select id="${id}"><option value="" data-i18n="${first}">${english[first]}</option></select></label>`;
   return `<aside id="archive-sidebar" class="${entries ? "list-page" : "detail-sidebar"}"
-    data-manifest="${h(publicPath(base, "/search/manifest.json"))}" data-source="${source}" data-page="${page}" data-current="${h(current)}">
+    data-list="${h(publicPath(base, "/list/conversations.json"))}" data-source="${source}" data-page="${page}" data-current="${h(current)}">
     <nav class="source-tabs" aria-label="Conversations" data-i18n-aria="browse">${tabs}</nav>
     <details class="archive-filters js-only"><summary data-i18n="filters">${english.filters}</summary>
       <div class="filter-grid">

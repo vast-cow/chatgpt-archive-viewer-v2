@@ -1,40 +1,51 @@
-import { restoreIndex, searchShards } from "../search/engine.ts";
-import { createIntlTokenizer } from "../search/tokenize.ts";
-import type { SearchKind, SearchShard } from "../search/types.ts";
+import { collectShardPostings, intersectPostings, mergePostings } from "../search/engine.ts";
+import { createIndexLoader } from "../search/load-index.ts";
+import type { SearchManifest } from "../search/types.ts";
+import { rankSearchResults, searchPage } from "./search-results.ts";
 import type { WorkerRequest, WorkerResponse } from "./worker-protocol.ts";
 
-const indexes = new Map<string, Promise<ReturnType<typeof restoreIndex>>>();
-const tokenize = typeof globalThis.Intl?.Segmenter === "function" ? createIntlTokenizer() : undefined;
-
-function load(base: string, kind: SearchKind, shard: SearchShard) {
-  const url = new URL(shard.file, base).href;
-  let pending = indexes.get(url);
-  if (!pending) {
-    pending = (async () => {
-      const response = await fetch(url);
-      if (!response.ok) throw new Error(`Search index request failed (${response.status})`);
-      return restoreIndex(kind, await response.text());
-    })().catch((error: unknown) => {
-      indexes.delete(url);
-      throw error;
-    });
-    indexes.set(url, pending);
-  }
-  return pending;
-}
+let manifest: SearchManifest;
+let load: ReturnType<typeof createIndexLoader>;
+let currentSearch: number;
+let ranked: number[] | undefined;
+const send = (response: WorkerResponse) => self.postMessage(response);
 
 self.addEventListener("message", async (event: MessageEvent<WorkerRequest>) => {
-  const { id, query, includeCode, base, manifest } = event.data;
-  if (!tokenize) return;
-  let response: WorkerResponse;
-  try {
-    const terms = tokenize(query);
-    const hits = await searchShards(manifest, (kind, shard) => load(base, kind, shard), terms, includeCode);
-    response = { id, hits, terms };
-  } catch (error) {
-    response = { id, error: error instanceof Error ? error.message : String(error) };
+  const request = event.data;
+  if (request.type === "init") {
+    manifest = request.manifest;
+    load = createIndexLoader(request.base);
+    return;
   }
-  self.postMessage(response);
-});
+  const { id } = request;
+  if (request.type === "page") {
+    if (ranked && currentSearch === request.searchId) {
+      send({ type: "page", id, ...searchPage(ranked, request.page) });
+    } else {
+      send({ type: "error", id });
+    }
+    return;
+  }
 
-self.postMessage({ ready: true, fullText: Boolean(tokenize) } satisfies WorkerResponse);
+  currentSearch = id;
+  ranked = undefined;
+  const { terms, includeCode, order } = request;
+  const titles = collectShardPostings(manifest, load, terms, ["title"]);
+  const fullText = Promise.allSettled([
+    collectShardPostings(manifest, load, terms, includeCode ? ["text", "code"] : ["text"]),
+  ]);
+  try {
+    const titlePostings = await titles;
+    if (id !== currentSearch) return;
+    const titleIds = intersectPostings(titlePostings).map((hit) => hit.id).sort((a, b) => b - a);
+    send({ type: "title", id, ...searchPage(titleIds, 1) });
+    const [text] = await fullText;
+    if (id !== currentSearch) return;
+    if (text.status === "rejected") throw text.reason;
+    const hits = intersectPostings(mergePostings(titlePostings, text.value));
+    ranked = rankSearchResults(hits, titleIds, order);
+    send({ type: "page", id, ...searchPage(ranked, 1) });
+  } catch {
+    if (id === currentSearch) send({ type: "error", id });
+  }
+});

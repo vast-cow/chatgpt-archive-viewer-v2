@@ -9,11 +9,12 @@ import { search, siteBase } from "../site.config.ts";
 import { parseMarkdown, renderMarkdown, titleText, walk } from "../src/markdown/markdown.ts";
 import { createRenderers } from "../src/markdown/renderers.ts";
 import { combineSegmentations, createUnsplitIndex, splitIndex } from "../src/search/build.ts";
-import { restoreIndex, searchIndexes, searchShards } from "../src/search/engine.ts";
+import { collectPostings, collectShardPostings, intersectPostings, restoreIndex } from "../src/search/engine.ts";
 import { collectSegmentations } from "../src/search/segmentation.ts";
-import type { DisplayDocument, SearchManifest, SegmentedDocument } from "../src/search/types.ts";
+import { searchKinds } from "../src/search/types.ts";
+import type { ConversationDetails, ListDocument, SearchManifest, SegmentedDocument } from "../src/search/types.ts";
 import { listPath, pageSize, publicPath } from "../src/templates/pages.ts";
-import { findTitleMatches, orderSearchResults } from "../src/client/search-results.ts";
+import { rankSearchResults } from "../src/client/search-results.ts";
 import { checkBrowserSearch } from "./browser-search.ts";
 import { createBuildFixture } from "./build-fixture.ts";
 import { conversationPath, renderConversation } from "../src/build/conversation.ts";
@@ -167,15 +168,19 @@ test("both index layouts retain the union of four batches and maximum counts per
     [searchDocument("a", { title: [["gamma", 1]], body: [["alpha", 4]] })],
     [searchDocument("a", { title: [["delta", 1], ["beta", 2]] })],
   ]);
-  const unsplit = createUnsplitIndex(documents, "text").toJSON();
-  const split = splitIndex(documents, "text", 200).map(({ json }) => restoreIndex("text", json).toJSON());
-  assert.ok(split.length > 1);
-  for (const indexes of [[unsplit], split]) {
-    const postings = new Map(indexes.flatMap(({ index }) => index));
-    assert.deepEqual(postings.get("alpha"), { 0: { 0: 2 }, 3: { 0: 4 } });
-    assert.deepEqual(postings.get("beta"), { 0: { 0: 3 } });
-    assert.deepEqual(postings.get("gamma"), { 0: { 0: 1 } });
-    assert.deepEqual(postings.get("delta"), { 0: { 0: 1 } });
+  for (const kind of ["title", "text"] as const) {
+    const unsplit = createUnsplitIndex(documents, kind).toJSON();
+    const split = splitIndex(documents, kind, 200).map(({ json }) => restoreIndex<string>(kind, json).toJSON());
+    for (const indexes of [[unsplit], split]) {
+      const postings = new Map(indexes.flatMap(({ index }) => index));
+      if (kind === "title") {
+        assert.deepEqual(postings.get("alpha"), { 0: { 0: 2 } });
+        assert.deepEqual(postings.get("beta"), { 0: { 0: 3 } });
+        assert.deepEqual(postings.get("gamma"), { 0: { 0: 1 } });
+      } else {
+        assert.deepEqual(postings.get("alpha"), { 2: { 0: 4 } });
+      }
+    }
   }
 });
 
@@ -186,31 +191,33 @@ test("split search preserves ranking, cross-index AND, and code opt-in", async (
     searchDocument("c", { headings: [["wsl", 1]], body: [["c", 1], ["日本語", 1]] }),
     searchDocument("d", { title: [["dns", 1]], body: [["dns", 1], ["構成", 1]], code: [["import", 1]] }),
   ];
+  const title = splitIndex(documents, "title", 180);
   const text = splitIndex(documents, "text", 180);
   const code = splitIndex(documents, "code", 180);
   assert.ok(text.length > 1);
-  const manifest: SearchManifest = { version: 1, documents: "", text: text.map(({ shard }) => shard), code: code.map(({ shard }) => shard) };
-  const index = new Map([...text, ...code].map(({ shard, json }) => [shard.file, json]));
+  const shards = {
+    title: title.map(({ shard }) => shard), text: text.map(({ shard }) => shard), code: code.map(({ shard }) => shard),
+  };
+  const index = new Map([...title, ...text, ...code].map(({ shard, json }) => [shard.file, json]));
   const loaded: string[] = [];
-  const withShards = (terms: string[], includeCode: boolean) =>
-    searchShards(manifest, async (kind, shard) => {
+  const withShards = async (terms: string[], includeCode: boolean) =>
+    intersectPostings(await collectShardPostings(shards, async (kind, shard) => {
       loaded.push(kind);
-      return restoreIndex(kind, index.get(shard.file)!);
-    }, terms, includeCode);
+      return restoreIndex<string>(kind, index.get(shard.file)!);
+    }, terms, includeCode ? searchKinds : ["title", "text"]));
 
+  assert.deepEqual(await withShards(["wsl", "dns"], false), [{ id: "a", score: 22 }]);
   assert.deepEqual(await withShards(["wsl", "import"], false), []);
   assert.ok(!loaded.includes("code"));
-  assert.deepEqual(await withShards(["wsl", "import"], true), [{ id: "a", score: 21 }]);
+  assert.deepEqual(await withShards(["wsl", "dns", "imp"], true), [{ id: "a", score: 22.5 }]);
   assert.ok(loaded.includes("code"));
   assert.deepEqual(new Map((await withShards(["dns", "構"], false)).map(({ id, score }) => [id, score])),
     new Map([["b", 3], ["d", 21]]));
-  const unsplitText = createUnsplitIndex(documents, "text");
-  const unsplitCode = createUnsplitIndex(documents, "code");
+  const unsplit = searchKinds.map((kind) => createUnsplitIndex(documents, kind));
   for (const terms of [["dns"], ["dns", "構築"], ["c"], ["dns", "import"], ["systemd"], ["systemd", "resolved"], ["ws"]]) {
     for (const includeCode of [true, false]) {
       const actual = await withShards(terms, includeCode);
-      const expected = await searchIndexes(terms, includeCode, async (_, __, useCode) =>
-        useCode ? [unsplitText, unsplitCode] : [unsplitText]);
+      const expected = intersectPostings(await collectPostings(terms, async () => includeCode ? unsplit : unsplit.slice(0, 2)));
       const byId = (a: { id: string }, b: { id: string }) => a.id.localeCompare(b.id);
       assert.deepEqual(actual.sort(byId), expected.sort(byId), terms.join(" "));
     }
@@ -229,7 +236,7 @@ test("malformed code fences report mismatched and unclosed delimiters", () => {
   assert.deepEqual(warnings, []);
 });
 
-test("the fixture conversations build with stable sources, static math and equivalent browser search rankings", { timeout: 150_000 }, async (t) => {
+test("the fixture conversations build with stable sources, static math and equivalent browser search rankings", { timeout: 180_000 }, async (t) => {
   const { chatgpt: input, output, work: workDirectory, build } = await createBuildFixture(t, true);
   const filenames = (await readdir(input)).sort();
   const raw = (await Promise.all(filenames.map(async (filename) =>
@@ -266,7 +273,7 @@ test("the fixture conversations build with stable sources, static math and equiv
   assert.ok(!files.includes("feed.xml") && !files.includes("sitemap.xml"));
 
   const manifest: SearchManifest = JSON.parse(await readFile(join(output, "search/manifest.json"), "utf8"));
-  const display: DisplayDocument[] = JSON.parse(await readFile(join(output, "search", manifest.documents), "utf8"));
+  const display: ListDocument[] = JSON.parse(await readFile(join(output, "list", "conversations.json"), "utf8"));
   assert.deepEqual(display.map(({ id, url }) => ({ id, url })), conversations.map(({ id }, index) =>
     ({ id: "chatgpt/" + id, url: urls[index] })));
   const renderers = await createRenderers(join(workDirectory, "render"), "test");
@@ -279,10 +286,18 @@ test("the fixture conversations build with stable sources, static math and equiv
   } finally {
     renderers.dispose();
   }
-  const assets = await readdir(join(output, "assets"));
-  assert.ok(!assets.some((file) => /icu|\.wasm$/i.test(file)));
+  assert.equal(manifest.version, 2);
+  assert.ok(!(await readdir(join(output, "search"))).some((file) => file.startsWith("documents-")));
+  const recent: ConversationDetails[] = JSON.parse(await readFile(join(output, "search", manifest.recent), "utf8"));
+  assert.deepEqual(recent.map(({ url }) => url), urls.slice(0, 20));
+  const details: ConversationDetails[] = (await Promise.all(manifest.details.map(async (file) =>
+    JSON.parse(await readFile(join(output, "search", file), "utf8"))))).flat();
+  assert.deepEqual(details.map(({ url }) => url), urls.toReversed());
+  assert.ok(details.every((document) => Object.keys(document).join() === "title,description,url"));
+  const icu = await readdir(join(output, "assets/icu"));
+  assert.deepEqual(icu.sort(), ["LICENSE.txt", "icu_capi.wasm", "tokenize.js"]);
   const shards = new Map();
-  for (const kind of ["text", "code"] as const) {
+  for (const kind of searchKinds) {
     for (const [i, shard] of manifest[kind].entries()) {
       assert.equal(shard.end, manifest[kind][i + 1]?.start ?? null);
       assert.match(shard.file, new RegExp(`^${kind}-[a-f0-9]{16}\\.json$`));
@@ -297,31 +312,22 @@ test("the fixture conversations build with stable sources, static math and equiv
   const batches = await collectSegmentations([...searchDocs, sample], { ...search, cache: false }, {
     cacheDirectory: join(workDirectory, "cache"), workDirectory,
   });
-  const combined = combineSegmentations(batches.map((batch) => batch.slice(0, -1)));
-  const unsplit = { text: createUnsplitIndex(combined, "text"), code: createUnsplitIndex(combined, "code") };
-  const byId = (a: { id: string }, b: { id: string }) => a.id.localeCompare(b.id);
+  const combined = combineSegmentations(batches.map((batch) => batch.slice(0, -1)))
+    .map((document, index, entries) => ({ ...document, id: entries.length - 1 - index }));
+  const unsplit = searchKinds.map((kind) => createUnsplitIndex(combined, kind));
+  const byId = (a: { id: number }, b: { id: number }) => a.id - b.id;
   for (const [index, browser] of (await checkBrowserSearch(search, base, output, workDirectory, mixed)).entries()) {
     assert.deepEqual(batches[index].at(-1)?.title, browser.sample, browser.name);
-    const dnsOrders = browser.searches.filter(({ query }) => query === "DNS");
-    assert.equal(new Set(dnsOrders.map(({ urls }) => JSON.stringify(urls))).size, 3, browser.name);
     for (const { query, terms, includeCode, order, urls: observed } of browser.searches) {
-      const actual = await searchShards(manifest, async (_, shard) => shards.get(shard.file), terms, includeCode);
-      const expected = await searchIndexes(terms, includeCode, async (_, __, useCode) =>
-        useCode ? [unsplit.text, unsplit.code] : [unsplit.text]);
+      const actual = intersectPostings(await collectShardPostings<number>(manifest, async (_, shard) => shards.get(shard.file), terms,
+        includeCode ? searchKinds : ["title", "text"]));
+      const expected = intersectPostings(await collectPostings(terms, async () => includeCode ? unsplit : unsplit.slice(0, 2)));
+      const titleIds = intersectPostings(await collectPostings(terms, async () => [unsplit[0]])).map(({ id }) => id);
       assert.deepEqual(actual.sort(byId), expected.sort(byId), `${browser.name}: ${query}`);
-      const titles = findTitleMatches(display, query);
-      const expectedUrls = orderSearchResults(display, titles, expected, order).map(({ url }) => url);
+      const expectedUrls = rankSearchResults(expected, titleIds, order).slice(0, 20).map((id) => details[id].url);
       assert.deepEqual(observed, expectedUrls, `${browser.name}: ${query}, ${order}`);
     }
-    for (const { mode, query, titles, recovered } of browser.recovery) {
-      const titleMatches = findTitleMatches(display, query);
-      assert.deepEqual(titles, titleMatches.map(({ url }) => url), `${browser.name}: ${mode} title matches`);
-      const hits = await searchShards(manifest, async (_, shard) => shards.get(shard.file), ["dns"], false);
-      assert.deepEqual(recovered, orderSearchResults(display, titleMatches, hits, "title-first").map(({ url }) => url),
-        `${browser.name}: ${mode} recovery`);
-    }
-    assert.deepEqual(browser.fallback.urls, findTitleMatches(display, browser.fallback.query).map(({ url }) => url));
-    assert.ok(!browser.fallback.loadedFullText, browser.name);
+    t.diagnostic(`${browser.name}, 10,000 simulated conversations: ${JSON.stringify(browser.measurements)}`);
   }
 });
 

@@ -1,4 +1,4 @@
-import type { ListDocument, SearchManifest } from "../search/types.ts";
+import type { ListDocument } from "../search/types.ts";
 import type { Label } from "./labels.ts";
 
 const pageSize = 50;
@@ -30,13 +30,9 @@ export async function setupSidebar(translate: (key: Label) => string) {
     toggle.setAttribute("aria-expanded", String(open));
   });
   try {
-    const manifestUrl = new URL(sidebar.dataset.manifest!, location.href);
-    const response = await fetch(manifestUrl);
-    if (!response.ok) throw new Error("Could not load list manifest");
-    const manifest: SearchManifest = await response.json();
-    const shared = await fetch(new URL(manifest.documents, manifestUrl));
-    if (!shared.ok) throw new Error("Could not load conversations");
-    items = await shared.json();
+    const response = await fetch(new URL(sidebar.dataset.list!, location.href));
+    if (!response.ok) throw new Error("Could not load conversations");
+    items = await response.json();
     if (!Array.isArray(items)) throw new Error("Invalid conversations");
   } catch {
     status.hidden = false;
@@ -115,7 +111,7 @@ export async function setupSidebar(translate: (key: Label) => string) {
     shown += pageSize;
     list.append(...matches.slice(start, offset + shown).map(entry));
     more.hidden = offset + shown >= matches.length;
-    list.children[start]?.querySelector("a")?.focus();
+    list.children[start - offset]?.querySelector("a")?.focus();
   });
   document.addEventListener("interface-language", render);
   apply(false);

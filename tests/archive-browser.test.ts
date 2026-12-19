@@ -137,9 +137,20 @@ async function exerciseArchive() {
   query.value = "Archived example";
   query.dispatchEvent(event("input"));
   await waitFor(() => state() === "complete", "Broad search did not complete");
-  check(doc.querySelectorAll("#search-results li").length === 50, "Broad search did not paginate");
-  get<HTMLButtonElement>("#search-more").click();
-  check(doc.querySelectorAll("#search-results li").length === 52, "Search load more lost results");
+  const links = () => [...doc.querySelectorAll<HTMLAnchorElement>("#search-results a")].map((link) => link.getAttribute("href"));
+  const page = () => get("#search-page-count").textContent;
+  const first = links();
+  check(first.length === 20 && page() === "3ページ中 1ページ", "Broad search did not paginate");
+  get<HTMLButtonElement>("#search-next").click();
+  await waitFor(() => page() === "3ページ中 2ページ", "Page 2 did not load");
+  const second = links();
+  get<HTMLButtonElement>("#search-next").click();
+  await waitFor(() => page() === "3ページ中 3ページ", "Page 3 did not load");
+  check(second.length === 20 && links().length === 12 &&
+    new Set([...first, ...second, ...links()]).size === 52, "Search pages lost or duplicated results");
+  get<HTMLButtonElement>("#search-previous").click();
+  await waitFor(() => page() === "3ページ中 2ページ", "Previous page did not load");
+  check(links().join() === second.join(), "Previous returned a different page");
 }
 
 const media: Record<string, string> = {

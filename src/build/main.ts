@@ -13,6 +13,7 @@ import { writeSearchManifest } from "../search/build.ts";
 import { findBrowsers } from "../search/browsers.ts";
 import { buildRuns, streamShards } from "../search/merge.ts";
 import { cleanSearchCache, segmentBatches } from "../search/segmentation.ts";
+import { searchKinds } from "../search/types.ts";
 import type { ListDocument, SearchDocument } from "../search/types.ts";
 import { archiveListPage, listPath, listSources, notFoundPage, pageSize } from "../templates/pages.ts";
 import { publishAttachments } from "./attachments.ts";
@@ -26,14 +27,25 @@ const base = siteBase();
 
 async function writeAssets(directory: string) {
   const assets = join(directory, "assets");
-  await mkdir(assets, { recursive: true });
+  const icu = join(assets, "icu");
+  const icuSource = fileURLToPath(new URL("../", import.meta.resolve("icu")));
+  await mkdir(icu, { recursive: true });
+  const target = ["chrome120", "firefox121", "safari17"];
   await Promise.all([
     copyFile(join(root, "src/styles/site.css"), join(assets, "site.css")),
     build({
       absWorkingDir: root, entryPoints: { site: "src/client/site.ts", "search-worker": "src/client/search-worker.ts" },
-      bundle: true, format: "esm", platform: "browser", target: ["chrome120", "firefox121", "safari17"],
+      bundle: true, format: "esm", platform: "browser", target,
       outdir: assets, splitting: true, minify: true, logLevel: "warning", chunkNames: "[name]-[hash]",
     }),
+    // Keep ICU4X in its own entry so failed module loads can be retried independently.
+    build({
+      absWorkingDir: root, entryPoints: ["src/search/icu-tokenizer.ts"],
+      bundle: true, format: "esm", platform: "browser", target, external: ["fs"],
+      outfile: join(icu, "tokenize.js"), minify: true, logLevel: "warning",
+    }),
+    copyFile(join(icuSource, "icu_capi.wasm"), join(icu, "icu_capi.wasm")),
+    copyFile(join(icuSource, "LICENSE"), join(icu, "LICENSE.txt")),
   ]);
 }
 
@@ -175,6 +187,7 @@ try {
     .sort((a, b) => b.published.localeCompare(a.published));
   const codex = display.filter((doc) => doc.source === "codex");
   const ordered = [...chatgpt, ...codex];
+  await save("list/conversations.json", JSON.stringify(ordered));
   const bySource = { all: ordered, chatgpt, codex };
   let pages = 0;
   for (const source of listSources) {
@@ -201,16 +214,16 @@ try {
   });
   console.log(`Merging search tokens · ${seconds()} s`);
   const ids = ordered.map(({ id }) => id);
-  const runs = await buildRuns(work, segmentFiles, new Map(ids.map((id, index) => [id, index])));
+  const runs = await buildRuns(work, segmentFiles, new Map(ids.map((id, index) => [id, ids.length - 1 - index])));
   const manifest = await writeSearchManifest(join(staging, "search"), ordered,
-    (kind) => streamShards(searchDirectory, runs[kind], ids, kind));
+    (kind) => streamShards(searchDirectory, runs[kind], kind));
   const bytes = await outputBytes(staging);
   await publish(staging, work);
   published = true;
   if (search.cache) await cleanSearchCache(searchCache, ids);
   const peak = mib(process.resourceUsage().maxRSS * 1024);
   console.log(`Built ${chatgpt.length} ChatGPT and ${codex.length} Codex conversations, plus ${pages} list pages, in ${seconds()} s.`);
-  console.log(`Output: ${mib(bytes)} · peak Node RSS: ${peak} · search shards: ${manifest.text.length} text, ${manifest.code.length} code.`);
+  console.log(`Output: ${mib(bytes)} · peak Node RSS: ${peak} · search shards: ${searchKinds.map((kind) => `${manifest[kind].length} ${kind}`).join(", ")}.`);
 } finally {
   try {
     if (work) {

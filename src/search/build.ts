@@ -4,12 +4,12 @@ import { join } from "node:path";
 import { gzipSync } from "node:zlib";
 import { createIndex, fieldsFor } from "./engine.ts";
 import type { IndexedDocument } from "./engine.ts";
-import { searchFields, searchManifestVersion } from "./types.ts";
-import type { DisplayDocument, SearchKind, SearchManifest, SearchShard, SegmentedDocument } from "./types.ts";
+import { detailsShardSize, searchFields, searchKinds, searchManifestVersion, searchPageSize } from "./types.ts";
+import type { SearchId, DisplayDocument, SearchKind, SearchManifest, SearchShard, SegmentedDocument } from "./types.ts";
 
 export const targetSize = 64 * 1024;
 type Field = ReturnType<typeof fieldsFor>[number];
-type Posting = { id: string; field: Field; count: number };
+type Posting<Id> = { id: Id; field: Field; count: number };
 
 export function combineSegmentations(batches: readonly SegmentedDocument[][]): SegmentedDocument[] {
   return (batches[0] ?? []).map(({ id }, index) => {
@@ -27,8 +27,8 @@ export function combineSegmentations(batches: readonly SegmentedDocument[][]): S
   });
 }
 
-function vocabularyFor(documents: readonly SegmentedDocument[], kind: SearchKind): Map<string, Posting[]> {
-  const vocabulary = new Map<string, Posting[]>();
+function vocabularyFor<Id extends SearchId>(documents: readonly SegmentedDocument<Id>[], kind: SearchKind) {
+  const vocabulary = new Map<string, Posting<Id>[]>();
   for (const document of documents) {
     for (const field of fieldsFor(kind)) {
       for (const [term, count] of document[field]) {
@@ -42,8 +42,8 @@ function vocabularyFor(documents: readonly SegmentedDocument[], kind: SearchKind
   return vocabulary;
 }
 
-function serializeSlice(kind: SearchKind, range: string[], vocabulary: Map<string, Posting[]>): string {
-  const documents = new Map<string, IndexedDocument>();
+function serializeSlice<Id extends SearchId>(kind: SearchKind, range: string[], vocabulary: Map<string, Posting<Id>[]>): string {
+  const documents = new Map<Id, IndexedDocument<Id>>();
   for (const term of range) {
     for (const { id, field, count } of vocabulary.get(term)!) {
       let document = documents.get(id);
@@ -58,9 +58,9 @@ function serializeSlice(kind: SearchKind, range: string[], vocabulary: Map<strin
   return JSON.stringify(createIndex(kind, documents.values()));
 }
 
-export function createUnsplitIndex(documents: readonly SegmentedDocument[], kind: SearchKind) {
+export function createUnsplitIndex<Id extends SearchId>(documents: readonly SegmentedDocument<Id>[], kind: SearchKind) {
   return createIndex(kind, documents.map((document) => {
-    const indexed: IndexedDocument = { id: document.id };
+    const indexed: IndexedDocument<Id> = { id: document.id };
     for (const field of fieldsFor(kind)) {
       indexed[field] = document[field].flatMap(([term, count]) => Array<string>(count).fill(term));
     }
@@ -68,7 +68,7 @@ export function createUnsplitIndex(documents: readonly SegmentedDocument[], kind
   }));
 }
 
-export function splitIndex(documents: readonly SegmentedDocument[], kind: SearchKind, target = targetSize) {
+export function splitIndex<Id extends SearchId>(documents: readonly SegmentedDocument<Id>[], kind: SearchKind, target = targetSize) {
   if (!Number.isFinite(target) || target <= 0) throw new Error("Expected a positive shard size target");
   const vocabulary = vocabularyFor(documents, kind);
   const terms = [...vocabulary.keys()].sort();
@@ -121,24 +121,50 @@ export function hashedName(stem: string, json: string): string {
 }
 
 export async function writeSearchManifest(
-  directory: string, display: DisplayDocument[],
+  directory: string, display: readonly DisplayDocument[],
   shards: (kind: SearchKind) => AsyncIterable<{ shard: SearchShard; json: string }>,
 ) {
   await mkdir(directory, { recursive: true });
-  const json = JSON.stringify(display);
-  const manifest: SearchManifest = { version: searchManifestVersion, documents: hashedName("documents", json), text: [], code: [] };
-  await writeFile(join(directory, manifest.documents), json);
-  for (const kind of ["text", "code"] as const) {
-    for await (const { shard, json: data } of shards(kind)) {
-      manifest[kind].push(shard);
-      await writeFile(join(directory, shard.file), data);
+  async function writeDetails(stem: string, entries: readonly DisplayDocument[]) {
+    const json = JSON.stringify(entries.map(({ title, description, url }) => ({ title, description, url })));
+    const file = hashedName(stem, json);
+    await writeFile(join(directory, file), json);
+    return file;
+  }
+  const files = {
+    version: searchManifestVersion,
+    recent: await writeDetails("recent", display.slice(0, searchPageSize)),
+    details: [] as string[],
+    title: [] as SearchShard[],
+    text: [] as SearchShard[],
+    code: [] as SearchShard[],
+  };
+  // Higher numeric IDs come first in the archive's display order.
+  for (let end = display.length; end > 0; end -= detailsShardSize) {
+    const entries = display.slice(Math.max(0, end - detailsShardSize), end).reverse();
+    files.details.push(await writeDetails("details", entries));
+  }
+  for (const kind of searchKinds) {
+    for await (const { shard, json } of shards(kind)) {
+      files[kind].push(shard);
+      await writeFile(join(directory, shard.file), json);
     }
   }
-  manifest.generation = contentHash(JSON.stringify(manifest));
+  const manifest: SearchManifest = { ...files, generation: contentHash(JSON.stringify(files)) };
   await writeFile(join(directory, "manifest.json"), JSON.stringify(manifest));
   return manifest;
 }
 
 export function writeSearchData(directory: string, documents: SegmentedDocument[], display: DisplayDocument[]) {
-  return writeSearchManifest(directory, display, async function* (kind) { yield* splitIndex(documents, kind); });
+  const ids = new Map(display.map(({ id }, index) => [id, display.length - 1 - index]));
+  if (ids.size !== display.length || documents.length !== display.length ||
+      new Set(documents.map(({ id }) => id)).size !== ids.size) {
+    throw new Error("Search indexes and details must contain the same unique conversations.");
+  }
+  const indexed = documents.map((document) => {
+    const id = ids.get(document.id);
+    if (id === undefined) throw new Error(`Missing search details for ${document.id}.`);
+    return { ...document, id };
+  }).sort((a, b) => a.id - b.id);
+  return writeSearchManifest(directory, display, async function* (kind) { yield* splitIndex(indexed, kind); });
 }

@@ -1,8 +1,12 @@
 type Range = { start: number; end: number };
 
-const graphemes = typeof globalThis.Intl?.Segmenter === "function"
-  ? new Intl.Segmenter(undefined, { granularity: "grapheme" })
-  : undefined;
+const graphemes = (() => {
+  try {
+    return new Intl.Segmenter(undefined, { granularity: "grapheme" });
+  } catch {
+    return undefined;
+  }
+})();
 
 export function highlightTerms(terms: readonly string[]): string[] {
   return [...new Set(terms.map((term) => term.normalize("NFKC").toLowerCase()).filter(Boolean))];

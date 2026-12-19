@@ -9,20 +9,25 @@ export interface SearchDocument {
   code: string;
 }
 
-export const textFields = ["title", "headings", "description", "body"] as const;
+export const titleFields = ["title"] as const;
+export const textFields = ["headings", "description", "body"] as const;
 export const codeFields = ["code"] as const;
-export const searchFields = [...textFields, ...codeFields] as const;
+export const searchFields = [...titleFields, ...textFields, ...codeFields] as const;
 export type SearchField = typeof searchFields[number];
 
 export type TokenCount = [token: string, count: number];
-export type SegmentedDocument = { id: string } & Record<SearchField, TokenCount[]>;
+export type SearchId = string | number;
+export type SegmentedDocument<Id extends SearchId = string> = { id: Id } & Record<SearchField, TokenCount[]>;
 
-export interface DisplayDocument {
-  id: string;
+export interface ConversationDetails {
   title: string;
   description: string;
-  published: string;
   url: string;
+}
+
+export interface DisplayDocument extends ConversationDetails {
+  id: string;
+  published: string;
 }
 
 export interface ListDocument extends DisplayDocument {
@@ -34,12 +39,17 @@ export interface ListDocument extends DisplayDocument {
   untitled?: boolean;
 }
 
-export const searchManifestVersion = 1;
+export const searchManifestVersion = 2;
+export const searchPageSize = 20;
+export const detailsShardSize = 64;
+export const searchKinds = ["title", "text", "code"] as const;
 
 export interface SearchManifest {
   version: number;
-  generation?: string;
-  documents: string;
+  generation: string;
+  recent: string;
+  details: string[];
+  title: SearchShard[];
   text: SearchShard[];
   code: SearchShard[];
 }
@@ -51,4 +61,4 @@ export interface SearchShard {
   size: number;
 }
 
-export type SearchKind = "text" | "code";
+export type SearchKind = typeof searchKinds[number];

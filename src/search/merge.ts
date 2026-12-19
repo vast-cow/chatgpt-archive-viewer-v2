@@ -6,6 +6,7 @@ import { gzipSync } from "node:zlib";
 import { combineSegmentations, hashedName, targetSize } from "./build.ts";
 import { createIndex, fieldsFor } from "./engine.ts";
 import type { IndexedDocument } from "./engine.ts";
+import { searchKinds } from "./types.ts";
 import type { SearchKind, SegmentedDocument } from "./types.ts";
 
 type Posting = [document: number, field: number, count: number];
@@ -14,12 +15,12 @@ type Term = [term: string, postings: Posting[]];
 export async function buildRuns(
   directory: string, inputs: string[][], positions: ReadonlyMap<string, number>,
 ) {
-  const runs: Record<SearchKind, string[]> = { text: [], code: [] };
+  const runs: Record<SearchKind, string[]> = { title: [], text: [], code: [] };
   for (const [group, inputsForGroup] of inputs.entries()) {
     const batches: SegmentedDocument[][] = await Promise.all(inputsForGroup.map(async (path) =>
       JSON.parse(await readFile(path, "utf8"))));
     const documents = combineSegmentations(batches);
-    for (const kind of ["text", "code"] as const) {
+    for (const kind of searchKinds) {
       const fields = fieldsFor(kind);
       const terms = new Map<string, Posting[]>();
       for (const doc of documents) {
@@ -129,17 +130,17 @@ async function consolidate(directory: string, paths: string[], kind: SearchKind)
   return paths;
 }
 
-export async function* streamShards(directory: string, paths: string[], ids: string[], kind: SearchKind) {
+export async function* streamShards(directory: string, paths: string[], kind: SearchKind) {
   const fields = fieldsFor(kind);
   function* serialize(rows: Term[], end: string | null): Generator<{
     shard: { start: string; end: string | null; file: string; size: number }; json: string;
   }> {
-    const documents = new Map<number, IndexedDocument>();
+    const documents = new Map<number, IndexedDocument<number>>();
     for (const [term, postings] of rows) {
       for (const [ordinal, field, count] of postings) {
         let document = documents.get(ordinal);
         if (!document) {
-          document = { id: ids[ordinal] };
+          document = { id: ordinal };
           documents.set(ordinal, document);
         }
         const tokens = document[fields[field]] ??= [];

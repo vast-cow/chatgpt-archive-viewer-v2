@@ -2,8 +2,7 @@ import { createIntlTokenizer } from "./tokenize.ts";
 import { searchFields } from "./types.ts";
 import type { SearchDocument, SegmentedDocument } from "./types.ts";
 
-export function createDocumentSegmenter() {
-  const tokenize = createIntlTokenizer();
+export function createDocumentSegmenter(tokenize = createIntlTokenizer()) {
   return (documents: SearchDocument[]) => documents.map((document) => {
     const segmented = { id: document.id } as SegmentedDocument;
     for (const field of searchFields) {

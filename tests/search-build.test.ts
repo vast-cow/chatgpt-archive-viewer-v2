@@ -7,8 +7,8 @@ import { search } from "../site.config.ts";
 import { findBrowsers } from "../src/search/browsers.ts";
 import type { SearchConfig } from "../src/search/browsers.ts";
 import { createUnsplitIndex, splitIndex, writeSearchData } from "../src/search/build.ts";
-import { searchIndexes } from "../src/search/engine.ts";
-import { sameSearchGeneration } from "../src/search/manifest.ts";
+import { collectPostings, intersectPostings } from "../src/search/engine.ts";
+import { validateSearchManifest } from "../src/search/manifest.ts";
 import { collectSegmentations } from "../src/search/segmentation.ts";
 import { searchManifestVersion } from "../src/search/types.ts";
 import type { DisplayDocument, SearchDocument, SegmentedDocument } from "../src/search/types.ts";
@@ -43,7 +43,7 @@ const respond = browserRequests + `
     if (!(await post({ batch, documents: documentsFor(documents) })).ok) break;
   }
 `;
-function searchArticle(id: string, body: string): SearchDocument {
+function searchDocument(id: string, body: string): SearchDocument {
   return { id, title: "Browser Search", description: "", headings: "", body, code: "" };
 }
 
@@ -51,30 +51,55 @@ const cacheName = (id: string) => createHash("sha256").update(id).digest("hex") 
 
 test("search generations are deterministic and track metadata and index changes", async (t) => {
   const { output } = await createBuildFixture(t);
-  const articles: DisplayDocument[] = [{ id: "test", title: "Title", description: "", published: "", url: "/test.html" }];
+  const conversations: DisplayDocument[] = [{ id: "test", title: "Title", description: "", published: "", url: "/test.html" }];
   const documents: SegmentedDocument[] = [{
     id: "test", title: [["title", 1]], description: [], headings: [], body: [["word", 1]], code: [["code", 1]],
   }];
-  const first = await writeSearchData(output, documents, articles);
+  const first = await writeSearchData(output, documents, conversations);
   const { generation, ...legacy } = first;
   assert.equal(legacy.version, searchManifestVersion);
   assert.equal(generation, createHash("sha256").update(JSON.stringify(legacy)).digest("hex").slice(0, 16));
-  assert.deepEqual(await writeSearchData(output, documents, articles), first);
-  assert.ok(sameSearchGeneration(legacy, first));
-  assert.ok(sameSearchGeneration(first, legacy));
-  assert.ok(!sameSearchGeneration(legacy, { ...legacy, code: legacy.code.map((shard) => ({ ...shard, end: "z" })) }));
+  assert.deepEqual(await writeSearchData(output, documents, conversations), first);
+  assert.doesNotThrow(() => validateSearchManifest(first));
+  assert.throws(() => validateSearchManifest({ ...first, generation: "" }), /invalid search manifest/i);
+  assert.throws(() => validateSearchManifest({ ...first, code: first.code.map((shard) => ({ ...shard, end: "z" })) }));
+  assert.ok(!(await readdir(output)).some((file) => file.startsWith("documents-")));
 
-  articles[0].description = "New description";
-  const changedMetadata = await writeSearchData(output, documents, articles);
-  assert.ok(!sameSearchGeneration(first, changedMetadata));
-  assert.ok(!sameSearchGeneration(legacy, changedMetadata));
+  conversations[0].description = "New description";
+  const changedMetadata = await writeSearchData(output, documents, conversations);
+  assert.notEqual(first.generation, changedMetadata.generation);
+  assert.notEqual(first.recent, changedMetadata.recent);
+  assert.notDeepEqual(first.details, changedMetadata.details);
   assert.deepEqual(changedMetadata.text, first.text);
   assert.deepEqual(changedMetadata.code, first.code);
   documents[0].body = [["new", 1]];
-  const changedIndex = await writeSearchData(output, documents, articles);
-  assert.ok(!sameSearchGeneration(changedMetadata, changedIndex));
-  assert.equal(changedIndex.documents, changedMetadata.documents);
+  const changedIndex = await writeSearchData(output, documents, conversations);
+  assert.notEqual(changedMetadata.generation, changedIndex.generation);
+  assert.deepEqual(changedIndex.details, changedMetadata.details);
+  assert.equal(changedIndex.recent, changedMetadata.recent);
   assert.deepEqual(JSON.parse(await readFile(join(output, "manifest.json"), "utf8")), changedIndex);
+});
+
+test("details use fixed-size batches in ascending ID order and preserve same-date conversation order", async (t) => {
+  const { output } = await createBuildFixture(t);
+  const conversations: DisplayDocument[] = Array.from({ length: 65 }, (_, i) => ({
+    id: `conversation-${i}`, title: `Title ${i}`, description: "", published: "2026-01-01", url: `/${i}.html`,
+  }));
+  const documents: SegmentedDocument[] = conversations.map(({ id }) => ({
+    id, title: [["title", 1]], description: [], headings: [], body: [], code: [],
+  }));
+  const first = await writeSearchData(output, documents, conversations);
+  const read = async (file: string) => JSON.parse(await readFile(join(output, file), "utf8"));
+  const details = await Promise.all(first.details.map(read));
+  assert.deepEqual(details.map((shard) => shard.length), [64, 1]);
+  assert.deepEqual(details.flat().map(({ url }) => url), conversations.toReversed().map(({ url }) => url));
+  assert.deepEqual((await read(first.recent)).map(({ url }: { url: string }) => url), conversations.slice(0, 20).map(({ url }) => url));
+
+  const latest = { id: "latest", title: "Latest", description: "", published: "2026-01-02", url: "/latest.html" };
+  const second = await writeSearchData(output, [...documents, { ...documents[0], id: latest.id }], [latest, ...conversations]);
+  assert.equal(second.details[0], first.details[0]);
+  assert.notEqual(second.details[1], first.details[1]);
+  assert.equal((await read(second.recent))[0].url, latest.url);
 });
 
 test("browser configuration failures and invalid responses preserve published output", { timeout: 60_000 }, async (t) => {
@@ -142,7 +167,7 @@ test("browser configuration failures and invalid responses preserve published ou
   }
 });
 
-test("search cache tracks articles and browser versions and refreshes on demand", { timeout: 120_000 }, async (t) => {
+test("search cache tracks conversations and browser versions and refreshes on demand", { timeout: 120_000 }, async (t) => {
   const [first, second] = await findBrowsers(search);
   const { directory, chatgpt, writeChat, cache, configure, build: invoke } = await createBuildFixture(t);
   await Promise.all([
@@ -190,6 +215,11 @@ test("search cache tracks articles and browser versions and refreshes on demand"
   build(1, 1, 2, 0);
   build(0, 2, 0, 2, ["--refresh-search-cache"]);
   build(2, 0);
+  const icu = join(cache, "search", "icu4x");
+  assert.deepEqual((await readdir(icu)).sort(), ["first", "second"].map((id) => cacheName("chatgpt/" + id)).sort());
+  const cached = JSON.parse(await readFile(join(icu, cacheName("chatgpt/first")), "utf8"));
+  assert.ok(cached.document.body.some(([word]: [string]) => word === "日本語"));
+  assert.match(invoke().stdout, /icu4x \(2\.2\.0\): 2 cached, 0 to segment/);
   assert.ok((await readdir(firstCache)).every((file) => file.endsWith(".json")));
 });
 
@@ -235,7 +265,7 @@ test("cache cleanup removes obsolete hashes from known browser directories only 
   assert.equal(result.status, 1, result.error?.message ?? result.stdout + result.stderr);
   assert.match(result.stderr, /exit code 42/);
   assert.equal(await readFile(join(output, "search/manifest.json"), "utf8"), published);
-  for (const name of ["chrome", "chromium", "firefox", "webkitgtk"]) {
+  for (const name of ["chrome", "chromium", "firefox", "webkitgtk", "icu4x"]) {
     for (const id of ["delete", "old-name"]) assert.ok(await readFile(join(searchCache, name, cacheName("chatgpt/" + id)), "utf8"));
   }
   assert.doesNotMatch(result.stdout, /Search cache cleanup/);
@@ -244,7 +274,7 @@ test("cache cleanup removes obsolete hashes from known browser directories only 
   result = fixture.build();
   assert.equal(result.status, 0, result.stderr);
   assert.match(result.stdout, /1 cached, 1 to segment/);
-  assert.match(result.stdout, /deleted 8 obsolete file/);
+  assert.match(result.stdout, /deleted 10 obsolete file/);
   assert.deepEqual((await readdir(chrome)).sort(),
     [cacheName("chatgpt/keep"), cacheName("chatgpt/new-name"), cacheName("linked"), cacheName("directory"),
       "notes.json", cacheName("temporary") + ".tmp"].sort());
@@ -255,6 +285,7 @@ test("cache cleanup removes obsolete hashes from known browser directories only 
     assert.deepEqual(await readdir(join(searchCache, name)), [cacheName("chatgpt/keep")]);
     assert.equal(await readFile(join(searchCache, name, cacheName("chatgpt/keep")), "utf8"), "keep");
   }
+  assert.deepEqual((await readdir(join(searchCache, "icu4x"))).sort(), [cacheName("chatgpt/keep"), cacheName("chatgpt/new-name")].sort());
   assert.equal((await readdir(join(searchCache, "unknown"))).length, 3);
 });
 
@@ -312,18 +343,20 @@ test("disabling the search cache bypasses reads, writes and cleanup even during 
   assert.deepEqual(await snapshot(), before.filter(({ file }) => file === cacheName("chatgpt/keep")));
 });
 
-test("batch transfers count UTF-8 JSON bytes and isolate oversized articles", { timeout: 30_000 }, async (t) => {
+test("batch transfers count UTF-8 JSON bytes and isolate oversized conversations", { timeout: 30_000 }, async (t) => {
   const { directory, cache, work } = await createBuildFixture(t);
   const wrapper = join(directory, "browser");
   const log = join(directory, "batches.jsonl");
   const target = 1024 * 1024;
-  const first = searchArticle("first", '日本語 "\\');
-  const second = searchArticle("second", "small");
+  const first = searchDocument("first", '日本語 "\\');
+  const second = searchDocument("second", "small");
   const slack = target - Buffer.byteLength(JSON.stringify({ batch: 1, documents: [first, second] }));
-  first.body += "日".repeat(Math.floor(slack / 3)) + " ".repeat(slack % 3);
-  const documents = [first, second, searchArticle("third", "日".repeat(175_000)),
-    searchArticle("fourth", "本".repeat(175_000)), searchArticle("oversized", "語".repeat(350_000)),
-    searchArticle("last", "finish")];
+  // Use three-byte whitespace to exercise transfer sizes independently of word-break complexity.
+  const padding = "\u3000";
+  first.body += padding.repeat(Math.floor(slack / 3)) + " ".repeat(slack % 3);
+  const documents = [first, second, searchDocument("third", padding.repeat(175_000)),
+    searchDocument("fourth", padding.repeat(175_000)), searchDocument("oversized", padding.repeat(350_000)),
+    searchDocument("last", "finish")];
   const browserConfig = { ...config, browsers: { ...disabled, chrome: wrapper }, cache: false };
   const options = { cacheDirectory: join(cache, "search"), workDirectory: work };
   const observe = (haltAt: number) => browserRequests + `
@@ -369,9 +402,9 @@ test("batched browser segmentation preserves index serialization and search resu
   const browserConfig = { ...config, browsers: { ...disabled, [browser.name]: browser.executable }, cache: false };
   const options = { cacheDirectory: cache, workDirectory: work };
   const compact = [
-    { ...searchArticle("alpha", "日本語 DNS"), code: "wsl --import alpha" },
-    { ...searchArticle("beta", "C++ Linux"), code: "systemd-resolved" },
-    searchArticle("gamma", "DNS Linux DNS"),
+    { ...searchDocument("alpha", "日本語 DNS"), code: "wsl --import alpha" },
+    { ...searchDocument("beta", "C++ Linux"), code: "systemd-resolved" },
+    searchDocument("gamma", "DNS Linux DNS"),
   ];
   const expanded = compact.map((document) => ({
     ...document, body: document.body + "\u3000".repeat(200_000),
@@ -382,18 +415,19 @@ test("batched browser segmentation preserves index serialization and search resu
   assert.deepEqual(batched, single);
 
   const index = (entries: typeof single) => ({
+    title: createUnsplitIndex(entries, "title"),
     text: createUnsplitIndex(entries, "text"),
     code: createUnsplitIndex(entries, "code"),
   });
   const singleIndex = index(single);
   const batchedIndex = index(batched);
-  for (const kind of ["text", "code"] as const) {
+  for (const kind of ["title", "text", "code"] as const) {
     assert.deepEqual(batchedIndex[kind].toJSON(), singleIndex[kind].toJSON());
     assert.deepEqual(splitIndex(batched, kind), splitIndex(single, kind));
   }
   for (const [terms, includeCode] of [[["dns"], false], [["linux"], false], [["import"], true]] as const) {
-    const getHits = ({ text, code }: typeof singleIndex) =>
-      searchIndexes([...terms], includeCode, async () => includeCode ? [text, code] : [text]);
+    const getHits = async ({ title, text, code }: typeof singleIndex) =>
+      intersectPostings(await collectPostings(terms, async () => includeCode ? [title, text, code] : [title, text]));
     const expected = await getHits(singleIndex);
     assert.ok(expected.length > 0);
     assert.deepEqual(await getHits(batchedIndex), expected);

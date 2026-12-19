@@ -1,41 +1,44 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { findTitleMatches, orderSearchResults } from "../src/client/search-results.ts";
-import type { DisplayDocument } from "../src/search/types.ts";
+import { rankSearchResults, searchPage } from "../src/client/search-results.ts";
+import { createUnsplitIndex } from "../src/search/build.ts";
+import { collectPostings, intersectPostings } from "../src/search/engine.ts";
+import { createIntlTokenizer } from "../src/search/tokenize.ts";
+import type { SegmentedDocument } from "../src/search/types.ts";
 
-function article(id: string, title = id): DisplayDocument {
-  return { id, title, description: "", published: "", url: "" };
-}
-
-test("title matching requires every normalized substring and retains punctuation", () => {
-  const documents = [
-    article("1", "FFmpeg and ＧＰＴ"),
-    article("2", "C++"),
-    article("3", "Handling \"$@\""),
-    article("4", "ＧＰＴ with FFMPEG"),
-  ];
-  const ids = (query: string) => findTitleMatches(documents, query).map(({ id }) => id);
-  assert.deepEqual(ids("ＭＰＥＧ　 gpt"), ["1", "4"]);
-  assert.deepEqual(ids("++"), ["2"]);
-  assert.deepEqual(ids("$@"), ["3"]);
-  assert.deepEqual(ids("gpt ++"), []);
+test("title search uses normalized words and only the last word can match a prefix", async () => {
+  const tokenize = createIntlTokenizer();
+  const titles = ["FFmpeg and ＧＰＴ", "C++", "mDNS", "ＧＰＴ with FFMPEG"];
+  const documents = titles.map((title, id): SegmentedDocument<number> => ({
+    id, title: tokenize(title).map((term) => [term, 1]), description: [], headings: [], body: [], code: [],
+  }));
+  const index = createUnsplitIndex(documents, "title");
+  const ids = async (query: string) =>
+    intersectPostings(await collectPostings(tokenize(query), async () => [index])).map(({ id }) => id).sort();
+  for (const [query, expected] of [
+    ["ffm", [0, 3]], ["mpeg", []], ["Ｃ++", [1]], ["++", []], ["DNS", []],
+    ["ＦＦＭＰＥＧ　gp", [0, 3]], ["ffm gpt", []],
+  ] as const) {
+    assert.deepEqual(await ids(query), expected, query);
+  }
 });
 
-test("the three search orders merge results without duplicates and preserve article order on ties", () => {
-  const documents = ["title-only", "top", "both", "tie", "strong-title", "another-title", "hidden"].map((id) => article(id));
-  const titles = [documents[0], documents[2], documents[4], documents[5]];
+test("the three search orders use search scores, title matches and conversation order", () => {
   const hits = [
-    { id: "tie", score: 15 },
-    { id: "both", score: 15 },
-    { id: "strong-title", score: 20 },
-    { id: "top", score: 25 },
-    { id: "missing-document", score: 50 },
+    { id: 3, score: 21 }, { id: 4, score: 21 }, { id: 5, score: 20 },
+    { id: 2, score: 24 }, { id: 1, score: 40 }, { id: 0, score: 30 },
   ];
-  assert.deepEqual(orderSearchResults(documents, titles, hits, "full-text-first").map(({ id }) => id),
-    ["top", "strong-title", "both", "tie", "title-only", "another-title"]);
-  assert.deepEqual(orderSearchResults(documents, titles, hits, "title-first").map(({ id }) => id),
-    ["title-only", "both", "strong-title", "another-title", "top", "tie"]);
-  assert.deepEqual(orderSearchResults(documents, titles, hits, "relevance").map(({ id }) => id),
-    ["strong-title", "top", "both", "tie", "title-only", "another-title"]);
-  assert.deepEqual(orderSearchResults(documents, titles, [], "full-text-first"), titles);
+  const titles = [1, 3, 5];
+  assert.deepEqual(rankSearchResults([...hits], titles, "full-text-first"), [1, 0, 2, 4, 3, 5]);
+  assert.deepEqual(rankSearchResults([...hits], titles, "title-first"), [5, 3, 1, 0, 2, 4]);
+  assert.deepEqual(rankSearchResults([...hits], titles, "relevance"), [1, 3, 5, 0, 2, 4]);
+});
+
+test("pagination reports the total and emits each result exactly once at page boundaries", () => {
+  for (const count of [0, 1, 20, 21, 40, 41]) {
+    const ids = Array.from({ length: count }, (_, i) => count - 1 - i);
+    const pages = Array.from({ length: Math.max(1, Math.ceil(count / 20)) }, (_, i) => searchPage(ids, i + 1));
+    assert.ok(pages.every((page) => page.count === count && page.ids.length <= 20));
+    assert.deepEqual(pages.flatMap((page) => page.ids), ids);
+  }
 });
