@@ -3,18 +3,26 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { createHash } from "node:crypto";
 import { readFile, stat } from "node:fs/promises";
 import { createReadStream } from "node:fs";
+import { isIP, isIPv6 } from "node:net";
 import { pipeline } from "node:stream/promises";
 import { extname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { gzip } from "node:zlib";
 import { parseArgs, promisify } from "node:util";
-import { site, siteBase } from "../../site.config.ts";
+import { siteBase } from "../../site.config.ts";
 import { attachmentPath, cacheControlFor, headersFile, noStore, revalidate } from "./cache-policy.ts";
 
-const preview = new URL(site.previewUrl);
+const preview = siteBase();
+let host = "0.0.0.0";
 let port = Number(preview.port) || 4173;
 try {
-  const { values } = parseArgs({ options: { port: { type: "string" } } });
+  const { values } = parseArgs({ options: { host: { type: "string" }, port: { type: "string" } } });
+  if (values.host !== undefined) {
+    if (!isIP(values.host)) {
+      throw new Error("--host must be an IPv4 or IPv6 address.");
+    }
+    host = values.host;
+  }
   if (values.port !== undefined) {
     port = Number(values.port);
     if (!/^\d+$/.test(values.port) || port < 1 || port > 65535) {
@@ -34,7 +42,7 @@ if (!index?.isFile()) {
   process.exit(1);
 }
 
-const basePath = siteBase().pathname;
+const basePath = preview.pathname;
 const compress = promisify(gzip);
 const mediaTypes: Record<string, string> = {
   ".css": "text/css; charset=utf-8",
@@ -137,6 +145,14 @@ const server = createServer((request, response) => {
     response.end();
   });
 });
-server.listen(port, "127.0.0.1", () => {
-  console.log(`Preview at ${new URL(basePath, preview).href}`);
+server.listen(port, host, () => {
+  if (host.includes("%")) {
+    console.log(`Preview listening on [${host}]:${port}`);
+    return;
+  }
+  if (host !== "0.0.0.0") {
+    preview.hostname = isIPv6(host) ? `[${host}]` : host;
+    if (preview.hostname === "[::]") preview.hostname = "[::1]";
+  }
+  console.log(`Preview at ${preview.href} (listening on ${host})`);
 });
