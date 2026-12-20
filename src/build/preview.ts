@@ -1,5 +1,6 @@
 import { createServer } from "node:http";
 import type { IncomingMessage, ServerResponse } from "node:http";
+import { createHash } from "node:crypto";
 import { readFile, stat } from "node:fs/promises";
 import { createReadStream } from "node:fs";
 import { pipeline } from "node:stream/promises";
@@ -8,6 +9,7 @@ import { fileURLToPath } from "node:url";
 import { gzip } from "node:zlib";
 import { promisify } from "node:util";
 import { site, siteBase } from "../../site.config.ts";
+import { attachmentPath, cacheControlFor, headersFile, noStore, revalidate } from "./cache-policy.ts";
 
 const directory = fileURLToPath(new URL("../../dist/", import.meta.url));
 const preview = new URL(site.previewUrl);
@@ -37,8 +39,19 @@ function fileFor(path: string) {
     return;
   }
   if (segments.some((segment) => segment === "." || segment === ".." || /[\/\\\0]/.test(segment))) return;
-  if (segments.length === 1 && !segments[0]) return "index.html";
-  return segments.join("/");
+  const file = segments.join("/").replace(/\/{2,}/g, "/").replace(/^\//, "");
+  if (file === headersFile) return;
+  return file || "index.html";
+}
+
+function sendNotModified(request: IncomingMessage, response: ServerResponse, hash?: string): boolean {
+  const tag = hash && `"${hash}"`;
+  if (tag) response.setHeader("ETag", `W/${tag}`);
+  const condition = request.headers["if-none-match"]?.trim() ?? "";
+  const candidates = condition.matchAll(/(?:^|,)\s*(?:W\/)?("[^"]*")\s*(?=,|$)/g);
+  if (condition !== "*" && (!tag || ![...candidates].some(([, value]) => value === tag))) return false;
+  response.writeHead(304).end();
+  return true;
 }
 
 async function respond(request: IncomingMessage, response: ServerResponse) {
@@ -49,17 +62,21 @@ async function respond(request: IncomingMessage, response: ServerResponse) {
   const path = (request.url ?? "/").split("?", 1)[0];
   let file = fileFor(path);
   response.setHeader("X-Content-Type-Options", "nosniff");
+  response.setHeader("Cache-Control", revalidate);
   if (file?.startsWith("attachments/")) {
+    const attachment = attachmentPath.exec(file);
     const target = join(directory, file);
-    const info = await stat(target).catch(() => undefined);
-    if (!info?.isFile() || !/^attachments\/[a-f\d]{64}\.(?:png|jpg|gif|webp|avif|bin)$/.test(file)) {
+    const info = attachment && await stat(target).catch(() => undefined);
+    if (!attachment || !info?.isFile()) {
       response.writeHead(404).end();
       return;
     }
     const extension = extname(file);
+    const cacheControl = cacheControlFor(file);
+    response.setHeader("Cache-Control", cacheControl);
+    if (sendNotModified(request, response, cacheControl === noStore ? undefined : attachment[1])) return;
     response.setHeader("Content-Type", mediaTypes[extension] ?? "application/octet-stream");
     response.setHeader("Content-Length", info.size);
-    response.setHeader("Cache-Control", "private, max-age=31536000, immutable");
     if (extension === ".bin") response.setHeader("Content-Disposition", "attachment");
     if (request.method === "HEAD") response.end();
     else await pipeline(createReadStream(target), response);
@@ -69,17 +86,18 @@ async function respond(request: IncomingMessage, response: ServerResponse) {
     if (["ENOENT", "ENOTDIR", "EISDIR"].includes(error.code ?? "")) return;
     throw error;
   }) : undefined;
-  if (!contents) {
+  response.setHeader("Vary", "Accept-Encoding");
+  if (file && contents) {
+    response.setHeader("Cache-Control", cacheControlFor(file));
+    if (sendNotModified(request, response, createHash("sha256").update(contents).digest("hex"))) return;
+  } else {
     response.statusCode = 404;
     file = "404.html";
     contents = await readFile(join(directory, file));
   }
-  const extension = extname(file!);
+  const extension = extname(file);
   const font = extension === ".woff2";
   response.setHeader("Content-Type", mediaTypes[extension] ?? "application/octet-stream");
-  response.setHeader("Vary", "Accept-Encoding");
-  const immutable = /^(?:search\/(?:recent|title|text|code|details)-[a-f0-9]{16}|list\/[a-f0-9]{16}\/[1-9]\d*-[1-9]\d*)\.json$/.test(file!);
-  response.setHeader("Cache-Control", immutable ? "public, max-age=31536000, immutable" : font ? "public, max-age=86400" : "no-cache");
   if (!font && contents.byteLength > 512 && /(?:^|,\s*)gzip(?:\s*;\s*q=(?!0(?:\.0*)?(?:\s*,|$))[\d.]+)?(?:\s*,|$)/i.test(request.headers["accept-encoding"] ?? "")) {
     contents = await compress(contents);
     response.setHeader("Content-Encoding", "gzip");
@@ -91,7 +109,10 @@ async function respond(request: IncomingMessage, response: ServerResponse) {
 const server = createServer((request, response) => {
   void respond(request, response).catch((error: unknown) => {
     console.error(error);
-    if (!response.headersSent) response.writeHead(500);
+    if (!response.headersSent) {
+      response.removeHeader("ETag");
+      response.writeHead(500, { "Cache-Control": revalidate });
+    }
     response.end();
   });
 });

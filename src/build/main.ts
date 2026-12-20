@@ -17,6 +17,7 @@ import { searchKinds } from "../search/types.ts";
 import type { SearchDocument } from "../search/types.ts";
 import { layout, notFoundPage, sidebar } from "../templates/pages.ts";
 import { publishAttachments, resolveAttachments } from "./attachments.ts";
+import { headersFile, pagesHeaders } from "./cache-policy.ts";
 import { conversationPageId, conversationPath } from "./conversation.ts";
 import type { RenderedConversation } from "./conversation.ts";
 import { writeConversationLists } from "./list.ts";
@@ -298,6 +299,7 @@ await runBuildOperation("Build", async (signal) => {
     const runs = await buildRuns(work, segmentFiles, new Map(ids.map((id, index) => [id, ids.length - 1 - index])), signal);
     const manifest = await writeSearchManifest(join(staging, "search"), ordered,
       (kind) => streamShards(searchDirectory, runs[kind], kind, signal), signal);
+    await save(headersFile, pagesHeaders(base.pathname));
     const bytes = await outputBytes(staging, signal);
     signal.throwIfAborted();
     // Finish publishing or rolling back once the first rename starts.

@@ -25,7 +25,7 @@ All conversations share the existing browse tabs and search. Every copy gets a p
 
 Attachments are resolved within their own export. The build stores identical attachment content once across all exports.
 
-List pages include up to 50 conversations in the HTML, with pagination links that work without JavaScript. Conversation pages load the first batch for their service when the sidebar is visible. On mobile, open **Conversations** to load it. Use **Load more** to fetch the next batch. Tabs with the same range share a JSON file under `list/<list-data-hash>/`, and the local preview caches these files for one year.
+List pages include up to 50 conversations in the HTML, with pagination links that work without JavaScript. Conversation pages load the first batch for their service when the sidebar is visible. On mobile, open **Conversations** to load it. Use **Load more** to fetch the next batch. Tabs with the same range share a JSON file under `list/<list-data-hash>/`, which the browser can reuse for one year.
 
 ## Rendering cache
 
@@ -34,6 +34,20 @@ The build reuses conversation HTML fragments, search text, and MathJax results f
 Set `render.concurrency` to a positive integer to limit simultaneous conversation renders. The default is four or the CPU parallelism available to Node.js, whichever is lower. Set it to `1` to render on the main thread. Build logs show the parallelism used, cache hits, and cumulative operation times alongside rendering-stage elapsed time.
 
 For an archive whose generated HTML is about 1.05 GiB, plan for at least 1 GiB of additional cache space, plus temporary space while a build stages the next output. `npm run clean` removes the rendering cache along with the build output and search cache.
+
+## Browser caching
+
+`npm run build` writes `dist/_headers` for [Cloudflare Pages static assets](https://developers.cloudflare.com/pages/configuration/headers/), with URL rules scoped to the configured `site.basePath`. `npm run preview` and `npm run serve` apply the same cache policy. The local server responds with `304 Not Modified` when the browser revalidates an unchanged file using its `ETag`.
+
+| Files | Browser cache policy |
+| --- | --- |
+| Hashed list JSON, search JSON, and JavaScript chunks | Reuse for one year |
+| Attached images | Reuse for 30 days |
+| MathJax fonts and ICU4X files | Reuse for one day |
+| `.bin` attachments | Do not store in the HTTP cache |
+| HTML, CSS, `site.js`, `search-worker.js`, `search/manifest.json`, and other files | Revalidate before each reuse |
+
+Personal data in the archive, including conversation text and images, can remain in the browser's private cache on the device. This includes files that require revalidation. Clearing the browser cache removes cached copies. Files saved through a download can remain on the device separately.
 
 ## Search browsers
 
