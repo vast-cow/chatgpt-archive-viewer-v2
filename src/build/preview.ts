@@ -7,9 +7,25 @@ import { pipeline } from "node:stream/promises";
 import { extname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { gzip } from "node:zlib";
-import { promisify } from "node:util";
+import { parseArgs, promisify } from "node:util";
 import { site, siteBase } from "../../site.config.ts";
 import { attachmentPath, cacheControlFor, headersFile, noStore, revalidate } from "./cache-policy.ts";
+
+const preview = new URL(site.previewUrl);
+let port = Number(preview.port) || 4173;
+try {
+  const { values } = parseArgs({ options: { port: { type: "string" } } });
+  if (values.port !== undefined) {
+    port = Number(values.port);
+    if (!/^\d+$/.test(values.port) || port < 1 || port > 65535) {
+      throw new Error("--port must be an integer from 1 to 65535.");
+    }
+  }
+} catch (error) {
+  console.error(error instanceof Error ? error.message : error);
+  process.exit(1);
+}
+preview.port = String(port);
 
 const directory = fileURLToPath(new URL("../../dist/", import.meta.url));
 const index = await stat(join(directory, "index.html")).catch(() => undefined);
@@ -18,7 +34,6 @@ if (!index?.isFile()) {
   process.exit(1);
 }
 
-const preview = new URL(site.previewUrl);
 const basePath = siteBase().pathname;
 const compress = promisify(gzip);
 const mediaTypes: Record<string, string> = {
@@ -122,6 +137,6 @@ const server = createServer((request, response) => {
     response.end();
   });
 });
-server.listen(Number(preview.port) || 4173, "127.0.0.1", () => {
+server.listen(port, "127.0.0.1", () => {
   console.log(`Preview at ${new URL(basePath, preview).href}`);
 });

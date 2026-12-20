@@ -10,7 +10,7 @@ npm run preview
 
 Open [the local preview](http://127.0.0.1:4173/). Use the All, ChatGPT, and Codex tabs to browse conversations. The viewer supports Japanese and English interface text, alternate ChatGPT paths, and optional code search. Use a message’s **Permalink** to reopen it, including when it belongs to an alternate path. The full-text index covers the path selected at export time.
 
-For subsequent viewing, run `npm run preview` to serve the existing `dist/` on `127.0.0.1`. Run `npm run build` again to reflect changes to archives or source files. To host `dist/` on a private static server under a subdirectory, set `site.basePath` in `site.config.ts` before building. Set `site.title` there to change the title.
+For subsequent viewing, run `npm run preview` to serve the existing `dist/` on `127.0.0.1`. To use a different port, run `npm run preview -- --port 8080`. Run `npm run build` again to reflect changes to archives or source files. To host `dist/` on a private static server under a subdirectory, set `site.basePath` in `site.config.ts` before building. Set `site.title` there to change the title.
 
 Run `npm run check` for type checking, `npm test` for automated verification, or `npm run clean` to remove the build output and caches. Tests use synthetic data and temporary build directories. The browser tests run in every enabled search browser.
 
