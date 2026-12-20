@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
-import { appendFile, readFile, readdir, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, readFile, readdir, writeFile } from "node:fs/promises";
 import { createServer, get } from "node:http";
 import type { IncomingHttpHeaders, RequestOptions } from "node:http";
 import { join } from "node:path";
@@ -26,6 +26,25 @@ function request(url: URL, options: RequestOptions = {}) {
 }
 
 const etagFor = (body: Buffer) => `W/"${createHash("sha256").update(body).digest("hex")}"`;
+
+test("preview requires a built index file", async (t) => {
+  const { directory, output } = await createBuildFixture(t);
+  const expectMissingBuild = () => {
+    const preview = spawnSync(process.execPath, ["src/build/preview.ts"], {
+      cwd: directory, encoding: "utf8", timeout: 5000,
+    });
+    assert.ifError(preview.error);
+    assert.equal(preview.status, 1);
+    assert.equal(preview.stdout, "");
+    assert.equal(preview.stderr, 'No build found. Run "npm run build" first.\n');
+  };
+
+  expectMissingBuild();
+  await mkdir(output);
+  expectMissingBuild();
+  await mkdir(join(output, "index.html"));
+  expectMissingBuild();
+});
 
 test("build and preview apply the browser cache policy", { timeout: 60_000 }, async (t) => {
   const fixture = await createBuildFixture(t);

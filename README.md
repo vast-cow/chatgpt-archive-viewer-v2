@@ -4,12 +4,13 @@ Builds a private static site from a ChatGPT and Codex export with Node.js 22.18 
 
 ```sh
 npm ci
+npm run build
 npm run preview
 ```
 
 Open [the local preview](http://127.0.0.1:4173/). Use the All, ChatGPT, and Codex tabs to browse conversations. The viewer supports Japanese and English interface text, alternate ChatGPT paths, and optional code search. Use a message’s **Permalink** to reopen it, including when it belongs to an alternate path. The full-text index covers the path selected at export time.
 
-Run `npm run build` to generate `dist/` or `npm run serve` to serve an existing build on `127.0.0.1`. To host `dist/` on a private static server under a subdirectory, set `site.basePath` in `site.config.ts` before building. Set `site.title` there to change the title.
+For subsequent viewing, run `npm run preview` to serve the existing `dist/` on `127.0.0.1`. Run `npm run build` again to reflect changes to archives or source files. To host `dist/` on a private static server under a subdirectory, set `site.basePath` in `site.config.ts` before building. Set `site.title` there to change the title.
 
 Run `npm run check` for type checking, `npm test` for automated verification, or `npm run clean` to remove the build output and caches. Tests use synthetic data and temporary build directories. The browser tests run in every enabled search browser.
 
@@ -37,7 +38,7 @@ For an archive whose generated HTML is about 1.05 GiB, plan for at least 1 GiB o
 
 ## Browser caching
 
-`npm run build` writes `dist/_headers` for [Cloudflare Pages static assets](https://developers.cloudflare.com/pages/configuration/headers/), with URL rules scoped to the configured `site.basePath`. `npm run preview` and `npm run serve` apply the same cache policy. The local server responds with `304 Not Modified` when the browser revalidates an unchanged file using its `ETag`.
+`npm run build` writes `dist/_headers` for [Cloudflare Pages static assets](https://developers.cloudflare.com/pages/configuration/headers/), with URL rules scoped to the configured `site.basePath`. `npm run preview` applies the same cache policy. The local server responds with `304 Not Modified` when the browser revalidates an unchanged file using its `ETag`.
 
 | Files | Browser cache policy |
 | --- | --- |

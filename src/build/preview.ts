@@ -12,6 +12,12 @@ import { site, siteBase } from "../../site.config.ts";
 import { attachmentPath, cacheControlFor, headersFile, noStore, revalidate } from "./cache-policy.ts";
 
 const directory = fileURLToPath(new URL("../../dist/", import.meta.url));
+const index = await stat(join(directory, "index.html")).catch(() => undefined);
+if (!index?.isFile()) {
+  console.error('No build found. Run "npm run build" first.');
+  process.exit(1);
+}
+
 const preview = new URL(site.previewUrl);
 const basePath = siteBase().pathname;
 const compress = promisify(gzip);

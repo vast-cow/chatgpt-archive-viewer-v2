@@ -8,11 +8,10 @@
   },
   "scripts": {
     "build": "node src/build/main.ts",
-    "preview": "npm run build && node src/build/preview.ts",
+    "preview": "node src/build/preview.ts",
     "check": "tsc --noEmit",
     "test": "node --test tests/*.test.ts",
-    "clean": "node src/build/clean.ts",
-    "serve": "node src/build/preview.ts"
+    "clean": "node src/build/clean.ts"
   },
   "dependencies": {
     "esbuild": "0.28.2",
