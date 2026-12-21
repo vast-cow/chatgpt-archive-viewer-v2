@@ -3,6 +3,7 @@ import { createIntlTokenizer } from "../search/tokenize.ts";
 import { detailsShardSize, searchManifestVersion, searchPageSize } from "../search/types.ts";
 import type { ConversationDetails, SearchManifest } from "../search/types.ts";
 import { hasNewArchive } from "./archive-data.ts";
+import { decodeGzip } from "./gzip.ts";
 import type { Label } from "./labels.ts";
 import { appendHighlightedText, highlightTerms } from "./search-highlight.ts";
 import { searchOrderLabels, searchPage } from "./search-results.ts";
@@ -22,6 +23,7 @@ interface ActiveSearch {
   id: number;
   terms: string[];
   data: SearchData;
+  cache?: RequestCache;
   title?: { page: SearchPage; painted: Promise<boolean> };
   fallback?: boolean;
   titleIds?: Promise<number[]>;
@@ -44,7 +46,7 @@ async function fetchJson(url: URL, cache?: RequestCache) {
   try {
     const response = await fetch(url, { cache, signal: abort.signal });
     if (!response.ok) throw new Error(`Search data request failed (${response.status})`);
-    return await response.json();
+    return await decodeGzip(response).json();
   } finally {
     clearTimeout(timeout);
   }
@@ -165,10 +167,10 @@ export function setupSearch(dialog: HTMLDialogElement, translate: (label: Label)
     }));
   }
 
-  function loadDetails(file: string, limit: number) {
+  function loadDetails(file: string, limit: number, cache?: RequestCache) {
     let pending = details.get(file);
     if (!pending) {
-      pending = fetchJson(new URL(file, base)).then((value: unknown) => {
+      pending = fetchJson(new URL(file, base), cache).then((value: unknown) => {
         if (!Array.isArray(value) || value.length > limit || value.some((conversation) => !conversation ||
             typeof conversation.title !== "string" || typeof conversation.description !== "string" || typeof conversation.url !== "string")) {
           throw new Error("Invalid search details");
@@ -190,7 +192,7 @@ export function setupSearch(dialog: HTMLDialogElement, translate: (label: Label)
   function pageDetails(search: ActiveSearch, page: SearchPage) {
     return Promise.all(page.ids.map(async (id) => {
       const file = search.data.manifest.details[Math.floor(id / detailsShardSize)];
-      const conversation = file && (await loadDetails(file, detailsShardSize))[id % detailsShardSize];
+      const conversation = file && (await loadDetails(file, detailsShardSize, search.cache))[id % detailsShardSize];
       if (!conversation) throw new Error("Missing search conversation details");
       return conversation;
     }));
@@ -237,7 +239,7 @@ export function setupSearch(dialog: HTMLDialogElement, translate: (label: Label)
       let result = page === 1 && search.title ? search.title.page : undefined;
       if (!result) {
         search.titleIds ??= import("./title-search.ts").then(({ searchTitles }) =>
-          searchTitles(base, search.data.manifest, search.terms));
+          searchTitles(base, search.data.manifest, search.terms, search.cache));
         result = searchPage(await search.titleIds, page);
       }
       const conversations = await pageDetails(search, result);
@@ -352,10 +354,13 @@ export function setupSearch(dialog: HTMLDialogElement, translate: (label: Label)
       showFallback(search);
       return;
     }
-    send(search, { type: "search", id: search.id, terms: search.terms, includeCode: code.checked, order: order.value as SearchOrder });
+    send(search, {
+      type: "search", id: search.id, terms: search.terms, cache: search.cache,
+      includeCode: code.checked, order: order.value as SearchOrder,
+    });
   }
 
-  function handleInput() {
+  function handleInput(cache?: RequestCache) {
     cancelSearch();
     if (composing || !data || reload) return;
     const raw = query.value.trim();
@@ -366,7 +371,7 @@ export function setupSearch(dialog: HTMLDialogElement, translate: (label: Label)
     }
     list.replaceChildren();
     setStatus("searching");
-    const search: ActiveSearch = { id: ++requestId, terms: [], data };
+    const search: ActiveSearch = { id: ++requestId, terms: [], data, cache };
     active = search;
     debounce = setTimeout(() => void runSearch(search, raw), 200);
   }
@@ -385,7 +390,7 @@ export function setupSearch(dialog: HTMLDialogElement, translate: (label: Label)
     else send(search, { type: "page", id, searchId: search.id, page });
   }
 
-  async function refresh() {
+  async function refresh(retrying = false) {
     if (loading || reload) return;
     const previous = data;
     loading = true;
@@ -393,7 +398,8 @@ export function setupSearch(dialog: HTMLDialogElement, translate: (label: Label)
     updateControls();
     if (!previous) setStatus("loading");
     try {
-      const manifest: SearchManifest = await fetchJson(manifestUrl, "no-cache");
+      const cache = retrying ? "reload" : undefined;
+      const manifest: SearchManifest = await fetchJson(manifestUrl, cache ?? "no-cache");
       if (manifest.version !== searchManifestVersion) {
         requireReload();
         return;
@@ -401,7 +407,7 @@ export function setupSearch(dialog: HTMLDialogElement, translate: (label: Label)
       validateSearchManifest(manifest);
       const next = previous?.manifest.generation === manifest.generation
         ? previous
-        : { manifest, recent: await loadDetails(manifest.recent, searchPageSize) };
+        : { manifest, recent: await loadDetails(manifest.recent, searchPageSize, cache) };
       cancelSearch();
       stopWorker();
       if (next !== previous) {
@@ -409,7 +415,7 @@ export function setupSearch(dialog: HTMLDialogElement, translate: (label: Label)
       }
       data = next;
       workerFailed = false;
-      handleInput();
+      handleInput(cache);
     } catch {
       if (await hasNewArchive()) requireReload();
       else {
@@ -430,8 +436,8 @@ export function setupSearch(dialog: HTMLDialogElement, translate: (label: Label)
     composing = false;
     handleInput();
   });
-  query.addEventListener("input", handleInput);
-  code.addEventListener("change", handleInput);
+  query.addEventListener("input", () => handleInput());
+  code.addEventListener("change", () => handleInput());
   order.addEventListener("change", () => {
     try {
       localStorage.setItem(orderKey, order.value);
@@ -442,7 +448,7 @@ export function setupSearch(dialog: HTMLDialogElement, translate: (label: Label)
   });
   previous.addEventListener("click", () => changePage(-1));
   next.addEventListener("click", () => changePage(1));
-  retry.addEventListener("click", () => void refresh());
+  retry.addEventListener("click", () => void refresh(true));
   dialog.addEventListener("scroll", () => { if (dialog.open) scroll = dialog.scrollTop; }, { passive: true });
   dialog.addEventListener("close", () => {
     if (composing) {

@@ -3,7 +3,7 @@ import type { SearchOrder } from "./search-results.ts";
 
 export type WorkerRequest =
   | { type: "init"; base: string; manifest: SearchManifest }
-  | { type: "search"; id: number; terms: string[]; includeCode: boolean; order: SearchOrder }
+  | { type: "search"; id: number; terms: string[]; includeCode: boolean; order: SearchOrder; cache?: RequestCache }
   | { type: "page"; id: number; searchId: number; page: number };
 
 export interface SearchPage {

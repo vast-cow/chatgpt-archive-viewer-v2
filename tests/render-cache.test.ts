@@ -6,7 +6,7 @@ import { availableParallelism } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { search } from "../site.config.ts";
-import { chatRecord, createBuildFixture, bodyHash, readBody } from "./build-fixture.ts";
+import { chatRecord, createBuildFixture, bodyHash, readBody, readGzip } from "./build-fixture.ts";
 
 const oneBrowser = { ...search, browsers: { chrome: true, chromium: false, firefox: false, webkitgtk: false } };
 
@@ -70,8 +70,8 @@ test("render cache tracks conversation and attachment changes independently of l
   build(0, 2);
   assert.deepEqual((await readdir(renderCache)).sort(), [name("new"), name("plain")].sort());
   assert.deepEqual(await assets(), []);
-  const manifest = JSON.parse(await readFile(join(output, "search/manifest.json"), "utf8"));
-  const recent = await readFile(join(output, "search", manifest.recent), "utf8");
+  const manifest = JSON.parse(await readGzip(join(output, "search/manifest.json.gz")));
+  const recent = await readGzip(join(output, "search", manifest.recent));
   assert.match(recent, /Changed text/);
   assert.match(recent, /New text/);
   assert.doesNotMatch(recent, /attached/);

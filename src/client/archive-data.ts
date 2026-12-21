@@ -1,6 +1,7 @@
 import { bodyBucket, bodyDirectory, bucketPrefix, digestPattern, mappingDirectory, mappingFilePattern } from "../archive/bodies.ts";
 import type { ConversationBody } from "../archive/bodies.ts";
 import { isConversationId } from "../archive/route.ts";
+import { decodeGzip } from "./gzip.ts";
 
 declare const __ARCHIVE_DATA_REVISION__: string;
 
@@ -11,7 +12,7 @@ const mappings = new Map<number, Map<string, string>>();
 export async function fetchArchiveJson(path: string, retry: boolean, signal?: AbortSignal): Promise<unknown> {
   const response = await fetch(new URL(path, archiveBase), { cache: retry ? "reload" : "default", signal });
   if (!response.ok) throw new Error(`Archive data request failed (${response.status})`);
-  return response.json();
+  return decodeGzip(response).json();
 }
 
 export async function hasNewArchive(signal?: AbortSignal): Promise<boolean> {
@@ -50,7 +51,7 @@ export async function loadConversation(
   const mapping = mappings.get(bucket) ?? await loadMapping(bucket, files[bucket], retry, signal);
   const hash = mapping.get(id);
   if (!hash) return;
-  const data = await fetchArchiveJson(`${bodyDirectory}/${hash}.json`, retry, signal) as Partial<ConversationBody> | null;
+  const data = await fetchArchiveJson(`${bodyDirectory}/${hash}.json.gz`, retry, signal) as Partial<ConversationBody> | null;
   if (data?.id !== id || typeof data.title !== "string" || typeof data.hasMath !== "boolean" || typeof data.html !== "string") {
     throw new Error("Invalid conversation body");
   }

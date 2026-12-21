@@ -20,5 +20,5 @@ export function listRange(counts: ListCounts, source: ListSource, page: number) 
   const start = offset + (page - 1) * pageSize + 1;
   if (page < 1 || start > last) return;
   const end = Math.min(start + pageSize - 1, last);
-  return { start, end, file: `${start}-${end}.json` };
+  return { start, end, file: `${start}-${end}.json.gz` };
 }

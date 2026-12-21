@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, readdir, rm } from "node:fs/promises";
+import { mkdtemp, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import type { ListDocument } from "../src/archive/list.ts";
 import { archiveUrl, parseArchiveRoute } from "../src/archive/route.ts";
+import { createJsonWriter } from "../src/build/json.ts";
 import { writeConversationLists } from "../src/build/list.ts";
+import { readGzip } from "./build-fixture.ts";
 
 test("shared list JSON contains ordered conversations at batch boundaries", async (t) => {
   const directory = await mkdtemp(join(tmpdir(), "conversation-list-test-"));
@@ -27,7 +29,7 @@ test("shared list JSON contains ordered conversations at batch boundaries", asyn
           url: `${base.pathname}#?c=${source}/${id}`, messageCount: 1, untitled: index === 0 || undefined,
         };
       });
-      const { data, pages } = await writeConversationLists(output, ordered, { chatgpt, codex });
+      const { data, pages } = await writeConversationLists(output, ordered, { chatgpt, codex }, createJsonWriter().write);
       assert.match(data.hash, /^[a-f\d]{16}$/);
       assert.deepEqual(data.counts, { chatgpt, codex });
       const folder = join(output, "list", data.hash);
@@ -44,9 +46,9 @@ test("shared list JSON contains ordered conversations at batch boundaries", asyn
         for (let page = 1; page <= count; page++) {
           const index = (page - 1) * 50;
           const expected = values.slice(index, index + 50);
-          const file = `${offset + index + 1}-${offset + index + expected.length}.json`;
+          const file = `${offset + index + 1}-${offset + index + expected.length}.json.gz`;
           expectedFiles.add(file);
-          const entries: ListDocument[] = JSON.parse(await readFile(join(folder, file), "utf8"));
+          const entries: ListDocument[] = JSON.parse(await readGzip(join(folder, file)));
           assert.deepEqual(entries, JSON.parse(JSON.stringify(expected)));
           assert.ok(entries.length <= 50);
           urls.push(...entries.map(({ url }) => url));

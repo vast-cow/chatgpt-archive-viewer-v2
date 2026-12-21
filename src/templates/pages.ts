@@ -2,13 +2,14 @@ import { listSources } from "../archive/list.ts";
 import { archiveUrl } from "../archive/route.ts";
 import { english } from "../client/labels.ts";
 import { searchOrderLabels } from "../client/search-results.ts";
+import { searchManifestFile } from "../search/types.ts";
 import { escapeHtml as h } from "./html.ts";
 import { label, publicPath, sourceName } from "./shared.ts";
 
 function searchDialog(base: URL) {
   const orders = Object.entries(searchOrderLabels).map(([value, key]) =>
     `<option value="${value}" data-i18n="${key}">${english[key]}</option>`).join("");
-  return `<dialog id="search-dialog" class="search-dialog" data-manifest="${h(publicPath(base, "/search/manifest.json"))}" aria-labelledby="search-heading">
+  return `<dialog id="search-dialog" class="search-dialog" data-manifest="${h(publicPath(base, `/search/${searchManifestFile}`))}" aria-labelledby="search-heading">
   <div class="dialog-header"><h2 id="search-heading" data-i18n="search">Search</h2>
     <form method="dialog"><button type="submit" data-i18n="close">Close</button></form></div>
   <label class="search-label" for="search-query" data-i18n="searchQuery">Search conversations</label>

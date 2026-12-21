@@ -2,8 +2,9 @@ import { createReadStream } from "node:fs";
 import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
-import { gzipSync } from "node:zlib";
+import { compressJson } from "../build/json.ts";
 import { combineSegmentations, hashedName, targetSize } from "./build.ts";
+import type { CompressedSearchShard } from "./build.ts";
 import { createIndex, fieldsFor } from "./engine.ts";
 import type { IndexedDocument } from "./engine.ts";
 import { searchKinds } from "./types.ts";
@@ -137,9 +138,7 @@ async function consolidate(directory: string, paths: string[], kind: SearchKind,
 
 export async function* streamShards(directory: string, paths: string[], kind: SearchKind, signal: AbortSignal) {
   const fields = fieldsFor(kind);
-  function* serialize(rows: Term[], end: string | null): Generator<{
-    shard: { start: string; end: string | null; file: string; size: number }; json: string;
-  }> {
+  function* serialize(rows: Term[], end: string | null): Generator<CompressedSearchShard> {
     const documents = new Map<number, IndexedDocument<number>>();
     for (const [term, postings] of rows) {
       for (const [ordinal, field, count] of postings) {
@@ -153,13 +152,14 @@ export async function* streamShards(directory: string, paths: string[], kind: Se
       }
     }
     const json = JSON.stringify(createIndex(kind, documents.values()));
-    const size = gzipSync(json).length;
+    const compressed = compressJson(json);
+    const size = compressed.gzip.length;
     if (size > targetSize && rows.length > 1) {
       const middle = rows.length >> 1;
       yield* serialize(rows.slice(0, middle), rows[middle][0]);
       yield* serialize(rows.slice(middle), end);
     } else {
-      yield { shard: { start: rows[0][0], end, file: hashedName(kind, json), size }, json };
+      yield { shard: { start: rows[0][0], end, file: hashedName(kind, json), size }, compressed };
     }
   }
 

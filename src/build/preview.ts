@@ -115,7 +115,8 @@ async function respond(request: IncomingMessage, response: ServerResponse) {
     if (["ENOENT", "ENOTDIR", "EISDIR"].includes(error.code ?? "")) return;
     throw error;
   }) : undefined;
-  response.setHeader("Vary", "Accept-Encoding");
+  const precompressed = file?.endsWith(".json.gz");
+  if (!precompressed || !contents) response.setHeader("Vary", "Accept-Encoding");
   if (file && contents) {
     response.setHeader("Cache-Control", cacheControlFor(file));
     if (sendNotModified(request, response, createHash("sha256").update(contents).digest("hex"))) return;
@@ -125,8 +126,8 @@ async function respond(request: IncomingMessage, response: ServerResponse) {
   }
   const extension = extname(file);
   const font = extension === ".woff2";
-  response.setHeader("Content-Type", mediaTypes[extension] ?? "application/octet-stream");
-  if (!font && contents.byteLength > 512 && /(?:^|,\s*)gzip(?:\s*;\s*q=(?!0(?:\.0*)?(?:\s*,|$))[\d.]+)?(?:\s*,|$)/i.test(request.headers["accept-encoding"] ?? "")) {
+  response.setHeader("Content-Type", precompressed ? "application/gzip" : mediaTypes[extension] ?? "application/octet-stream");
+  if (!precompressed && !font && contents.byteLength > 512 && /(?:^|,\s*)gzip(?:\s*;\s*q=(?!0(?:\.0*)?(?:\s*,|$))[\d.]+)?(?:\s*,|$)/i.test(request.headers["accept-encoding"] ?? "")) {
     contents = await compress(contents);
     response.setHeader("Content-Encoding", "gzip");
   }

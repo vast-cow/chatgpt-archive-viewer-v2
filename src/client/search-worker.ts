@@ -1,6 +1,6 @@
 import { collectShardPostings, intersectPostings, mergePostings } from "../search/engine.ts";
 import { createIndexLoader } from "../search/load-index.ts";
-import type { SearchManifest } from "../search/types.ts";
+import type { SearchKind, SearchManifest, SearchShard } from "../search/types.ts";
 import { rankSearchResults, searchPage } from "./search-results.ts";
 import type { WorkerRequest, WorkerResponse } from "./worker-protocol.ts";
 
@@ -29,10 +29,11 @@ self.addEventListener("message", async (event: MessageEvent<WorkerRequest>) => {
 
   currentSearch = id;
   ranked = undefined;
-  const { terms, includeCode, order } = request;
-  const titles = collectShardPostings(manifest, load, terms, ["title"]);
+  const { terms, includeCode, order, cache } = request;
+  const loadShard = (kind: SearchKind, shard: SearchShard) => load(kind, shard, cache);
+  const titles = collectShardPostings(manifest, loadShard, terms, ["title"]);
   const fullText = Promise.allSettled([
-    collectShardPostings(manifest, load, terms, includeCode ? ["text", "code"] : ["text"]),
+    collectShardPostings(manifest, loadShard, terms, includeCode ? ["text", "code"] : ["text"]),
   ]);
   try {
     const titlePostings = await titles;

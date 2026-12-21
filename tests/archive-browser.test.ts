@@ -142,7 +142,7 @@ async function exerciseArchive(base: string) {
   await waitFor(() => count() === 50, "All did not reset to the first batch");
   await fetch("/release-codex");
   await waitFor(() => frame.contentWindow!.performance.getEntriesByType("resource").some(({ name }) =>
-    name.endsWith("/54-54.json")), "Delayed Codex response did not finish");
+    name.endsWith("/54-54.json.gz")), "Delayed Codex response did not finish");
   check(count() === 50 && !includesCodex() && all.getAttribute("aria-current") === "page",
     "A stale Codex response replaced the selected All tab");
   more.click();
@@ -300,7 +300,7 @@ async function exerciseArchive(base: string) {
 }
 
 const media: Record<string, string> = {
-  ".js": "text/javascript", ".css": "text/css", ".html": "text/html", ".json": "application/json",
+  ".js": "text/javascript", ".css": "text/css", ".html": "text/html", ".gz": "application/gzip",
   ".png": "image/png", ".woff2": "font/woff2",
 };
 
@@ -373,12 +373,12 @@ test("archive browsing and search work in each configured browser", { timeout: 1
   const mappingFiles = await readdir(join(fixture.output, "body-map"));
   assert.equal(mappingFiles.length, 256);
   assert.ok(mappingFiles.every((file) => siteJs.includes(file)));
-  const published = await readFile(join(fixture.output, "search/manifest.json"), "utf8");
+  const published = await readFile(join(fixture.output, "search/manifest.json.gz"));
   await writeFile(join(fixture.chatgpt, "broken.json"), "{");
   const broken = fixture.build();
   assert.equal(broken.status, 1);
   assert.match(broken.stderr, /Could not read archive JSON/);
-  assert.equal(await readFile(join(fixture.output, "search/manifest.json"), "utf8"), published);
+  assert.deepEqual(await readFile(join(fixture.output, "search/manifest.json.gz")), published);
   const attachmentFiles = await readdir(join(fixture.output, "attachments"));
   assert.equal(attachmentFiles.length, 2);
   assert.ok(attachmentFiles.some((file) => file.endsWith(".bin")));
@@ -397,7 +397,7 @@ test("archive browsing and search work in each configured browser", { timeout: 1
 
   const bodyFiles = Object.fromEntries(await Promise.all([
     ["branch", "chatgpt/branch"], ["slow", "chatgpt/archive-0"], ["retry", "chatgpt/archive-1"], ["stale", "chatgpt/archive-2"],
-  ].map(async ([name, id]) => [`bodies/${await bodyHash(fixture.output, id)}.json`, name])));
+  ].map(async ([name, id]) => [`bodies/${await bodyHash(fixture.output, id)}.json.gz`, name])));
   const browsers = await findBrowsers(search);
   await Promise.all(browsers.map(async (browser) => {
     let resolve!: () => void;
@@ -449,11 +449,15 @@ test("archive browsing and search work in each configured browser", { timeout: 1
           await bodyReady;
           if (response.destroyed) return;
         }
-        if ((body === "retry" && requests.retry === 1) || (body === "stale" && publishedNewer)) {
-          response.writeHead(body === "stale" ? 404 : 503, { "Cache-Control": "no-store" }).end();
+        if (body === "retry" && requests.retry === 1) {
+          response.writeHead(200, { "Content-Type": "application/gzip", "Cache-Control": "no-store" }).end("Invalid gzip");
           return;
         }
-        const range = /^list\/[a-f\d]{16}\/(\d+-\d+)\.json$/.exec(file)?.[1];
+        if (body === "stale" && publishedNewer) {
+          response.writeHead(404, { "Cache-Control": "no-store" }).end();
+          return;
+        }
+        const range = /^list\/[a-f\d]{16}\/(\d+-\d+)\.json\.gz$/.exec(file)?.[1];
         if (range) {
           requests[range] = (requests[range] ?? 0) + 1;
           if (range === "51-53" && requests[range] === 1) {

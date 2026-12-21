@@ -9,7 +9,7 @@ export const bodyDirectory = "bodies";
 export const mappingDirectory = "body-map";
 export const bucketCount = 256;
 export const digestPattern = /^[a-f0-9]{64}$/;
-export const mappingFilePattern = /^[a-f0-9]{2}-[a-f0-9]{64}\.json$/;
+export const mappingFilePattern = /^[a-f0-9]{2}-[a-f0-9]{64}\.json\.gz$/;
 
 export function bodyBucket(id: string): number {
   // FNV-1a partitions IDs deterministically in both Node and the browser.

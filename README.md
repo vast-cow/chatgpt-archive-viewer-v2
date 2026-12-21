@@ -40,13 +40,15 @@ For an archive whose generated conversation data is about 1 GiB, plan for at lea
 
 `npm run build` writes `dist/_headers` for [Cloudflare Pages static assets](https://developers.cloudflare.com/pages/configuration/headers/), with URL rules scoped to the configured `site.basePath`. `npm run preview` applies the same cache policy. The local server responds with `304 Not Modified` when the browser revalidates an unchanged file using its `ETag`.
 
+The build stores conversation bodies, ID lookups, list batches, and search data as `.json.gz` files using gzip level 6. The viewer decompresses them with the browser's `DecompressionStream` API. Serve these files as `application/gzip` with no `Content-Encoding` header and exclude them from dynamic compression. Preview and the generated Cloudflare Pages headers use `Cache-Control: no-transform` for these files. Deploy the entire rebuilt `dist/` together so the viewer and its data use the same format.
+
 | Files | Browser cache policy |
 | --- | --- |
 | Content-hashed conversation bodies, ID lookup files, list JSON, search JSON, and JavaScript chunks | Reuse for one year |
 | Attached images | Reuse for 30 days |
 | MathJax fonts and ICU4X files | Reuse for one day |
 | `.bin` attachments | Do not store in the HTTP cache |
-| `index.html`, CSS, `site.js`, `search-worker.js`, `search/manifest.json`, and other files | Revalidate before each reuse |
+| `index.html`, CSS, `site.js`, `search-worker.js`, `search/manifest.json.gz`, and other files | Revalidate before each reuse |
 
 Personal data in the archive, including conversation text and images, can remain in the browser's private cache on the device. This includes files that require revalidation. Clearing the browser cache removes cached copies. Files saved through a download can remain on the device separately.
 

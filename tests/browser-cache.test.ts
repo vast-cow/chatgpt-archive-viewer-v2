@@ -7,7 +7,7 @@ import { createServer, get } from "node:http";
 import type { IncomingHttpHeaders, RequestOptions } from "node:http";
 import { join } from "node:path";
 import { test } from "node:test";
-import { gunzipSync } from "node:zlib";
+import { gunzipSync, gzipSync } from "node:zlib";
 import { search } from "../site.config.ts";
 import { chatRecord, createBuildFixture } from "./build-fixture.ts";
 
@@ -80,14 +80,16 @@ test("build and preview apply the browser cache policy", { timeout: 60_000 }, as
     if (i > 0) assert.equal(lines.shift(), "  ! Cache-Control");
     assert.ok(lines[0].startsWith("  Cache-Control: "));
     const pattern = path.replaceAll(".", "\\.").replaceAll("*", ".*").replace(/:[a-z]+/g, "[^/]+");
-    return { match: new RegExp(`^${pattern}$`), value: lines[0].slice("  Cache-Control: ".length) };
+    return { match: new RegExp(`^${pattern}$`), value: lines[0].slice("  Cache-Control: ".length), headers: lines.slice(1) };
   });
 
   const year = "private, max-age=31536000, immutable";
+  const gzipYear = `${year}, no-transform`;
+  const gzipRevalidate = `${revalidate}, no-transform`;
   const day = "private, max-age=86400";
   const listHash = (await readdir(join(output, "list"))).find((file) => /^[a-f0-9]{16}$/.test(file));
   assert.ok(listHash);
-  const searchFiles = (await readdir(join(output, "search"))).filter((file) => file !== "manifest.json");
+  const searchFiles = (await readdir(join(output, "search"))).filter((file) => file !== "manifest.json.gz");
   const chunks = (await readdir(join(output, "assets"))).filter((file) => /-[A-Z0-9]{8}\.js$/.test(file));
   const [font] = await readdir(join(output, "assets/fonts"));
   const attachments = await readdir(join(output, "attachments"));
@@ -99,16 +101,19 @@ test("build and preview apply the browser cache policy", { timeout: 60_000 }, as
   assert.equal(maps.length, 256);
   const files = {
     "": revalidate, "index.html": revalidate,
-    [`bodies/${body}`]: year, [`body-map/${maps[0]}`]: year,
+    [`bodies/${body}`]: gzipYear, [`body-map/${maps[0]}`]: gzipYear,
     "assets/site.css": revalidate, "assets/site.js": revalidate, "assets/search-worker.js": revalidate,
-    "search/manifest.json": revalidate, "assets/icu/tokenize.js": day, "assets/icu/icu_capi.wasm": day,
-    "assets/icu/LICENSE.txt": day, [`assets/fonts/${font}`]: day, [`list/${listHash}/1-1.json`]: year,
+    "search/manifest.json.gz": gzipRevalidate, "assets/icu/tokenize.js": day, "assets/icu/icu_capi.wasm": day,
+    "assets/icu/LICENSE.txt": day, [`assets/fonts/${font}`]: day, [`list/${listHash}/1-1.json.gz`]: gzipYear,
     [`attachments/${image}`]: "private, max-age=2592000, immutable", [`attachments/${binary}`]: "no-store",
-    ...Object.fromEntries(searchFiles.map((file) => [`search/${file}`, year])),
+    ...Object.fromEntries(searchFiles.map((file) => [`search/${file}`, gzipYear])),
     ...Object.fromEntries(chunks.map((file) => [`assets/${file}`, year])),
   };
   for (const [file, expected] of Object.entries(files)) {
-    assert.equal(rules.findLast(({ match }) => match.test(basePath + file))?.value, expected, file);
+    const rule = rules.findLast(({ match }) => match.test(basePath + file));
+    assert.equal(rule?.value, expected, file);
+    assert.deepEqual(rule.headers, file.endsWith(".json.gz")
+      ? ["  Content-Type: application/gzip", "  ! Content-Encoding"] : [], file);
   }
   await writeFile(join(chatgpt, "broken.json"), "{");
   const failed = fixture.build();
@@ -136,8 +141,8 @@ test("build and preview apply the browser cache policy", { timeout: 60_000 }, as
       assert.equal(result.headers["cache-control"], expected, file);
       assert.equal(result.body.length, 0, file);
     }
-    await writeFile(join(output, "search/title-unhashed.json"), "{}");
-    assert.equal((await previewRequest("search/title-unhashed.json")).headers["cache-control"], revalidate);
+    await writeFile(join(output, "search/title-unhashed.json.gz"), gzipSync("{}"));
+    assert.equal((await previewRequest("search/title-unhashed.json.gz")).headers["cache-control"], gzipRevalidate);
 
     const original = await previewRequest("");
     const etag = etagFor(original.body);
@@ -160,6 +165,30 @@ test("build and preview apply the browser cache policy", { timeout: 60_000 }, as
       assert.equal(result.headers.vary, "Accept-Encoding");
       assert.equal(result.headers["content-encoding"], undefined);
     }
+    for (const [file, cacheControl] of Object.entries(files).filter(([file]) => file.endsWith(".json.gz"))) {
+      const bytes = await readFile(join(output, file));
+      const tag = etagFor(bytes);
+      for (const acceptEncoding of ["gzip", "identity"]) {
+        const headers = { "Accept-Encoding": acceptEncoding };
+        const get = await previewRequest(file, { headers });
+        const head = await previewRequest(file, { headers, method: "HEAD" });
+        for (const response of [get, head]) {
+          assert.equal(response.status, 200, file);
+          assert.equal(response.headers["content-type"], "application/gzip", file);
+          assert.equal(response.headers["content-encoding"], undefined, file);
+          assert.equal(response.headers["content-length"], String(bytes.length), file);
+          assert.equal(response.headers.vary, undefined, file);
+          assert.equal(response.headers.etag, tag, file);
+        }
+        assert.deepEqual(get.body, bytes, file);
+        assert.equal(head.body.length, 0, file);
+        const unchanged = await previewRequest(file, { headers: { ...headers, "If-None-Match": tag } });
+        assert.equal(unchanged.status, 304, file);
+        assert.equal(unchanged.headers.etag, tag, file);
+        assert.equal(unchanged.headers["cache-control"], cacheControl, file);
+        assert.equal(unchanged.body.length, 0, file);
+      }
+    }
     const changed = Buffer.from(original.body);
     changed[0] ^= 1;
     await writeFile(join(output, "index.html"), changed);
@@ -181,7 +210,7 @@ test("build and preview apply the browser cache policy", { timeout: 60_000 }, as
     assert.equal(existing.status, 304);
     assert.equal(existing.headers["cache-control"], "no-store");
 
-    for (const file of ["_headers", "/%5fheaders", "404.html", "chatgpt/cache.html", "list/chatgpt-1.html", "search/title-0000000000000000.json", `attachments/${"0".repeat(64)}.png`]) {
+    for (const file of ["_headers", "/%5fheaders", "404.html", "chatgpt/cache.html", "list/chatgpt-1.html", "search/manifest.json", "search/title-0000000000000000.json.gz", `attachments/${"0".repeat(64)}.png`]) {
       const result = await previewRequest(file, { headers: { "If-None-Match": "*" } });
       assert.equal(result.status, 404, file);
       assert.equal(result.headers["cache-control"], revalidate, file);

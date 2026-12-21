@@ -1,11 +1,12 @@
 import { createHash } from "node:crypto";
-import { mkdir, writeFile } from "node:fs/promises";
+import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
 import { listRange, listSources, pageSize } from "../archive/list.ts";
 import type { ListCounts, ListDocument } from "../archive/list.ts";
+import type { WriteJson } from "./json.ts";
 
 export async function writeConversationLists(
-  directory: string, ordered: ListDocument[], counts: ListCounts, signal?: AbortSignal,
+  directory: string, ordered: ListDocument[], counts: ListCounts, writeJson: WriteJson, signal?: AbortSignal,
 ) {
   signal?.throwIfAborted();
   const hash = createHash("sha256").update(JSON.stringify({ pageSize, counts, ordered })).digest("hex").slice(0, 16);
@@ -21,7 +22,7 @@ export async function writeConversationLists(
       const range = listRange(counts, source, page);
       if (range && !written.has(range.file)) {
         const entries = ordered.slice(range.start - 1, range.end);
-        await writeFile(join(listDirectory, range.file), JSON.stringify(entries));
+        await writeJson(join(listDirectory, range.file), JSON.stringify(entries));
         written.add(range.file);
       }
     }

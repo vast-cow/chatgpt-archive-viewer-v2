@@ -13,7 +13,7 @@ import { pathSegment } from "../src/archive/types.ts";
 import { findBrowsers, withBrowser } from "../src/search/browsers.ts";
 import { collectPostings, intersectPostings, restoreIndex } from "../src/search/engine.ts";
 import type { ConversationDetails, SearchManifest } from "../src/search/types.ts";
-import { chatRecord, createBuildFixture, readBody } from "./build-fixture.ts";
+import { chatRecord, createBuildFixture, readBody, readGzip } from "./build-fixture.ts";
 
 const browserConfig = { ...search, browsers: { chrome: true, chromium: false, firefox: false, webkitgtk: false } };
 const base = "/private/exports/";
@@ -92,8 +92,8 @@ test("discovery accepts manifest-owned directories and rejects missing, nested-o
   const built = buildArchive();
   assert.equal(built.status, 0, built.stdout + built.stderr);
   const before = await readBody(output, "chatgpt/conventional");
-  const searchPath = join(output, "search/manifest.json");
-  const beforeSearch = await readFile(searchPath, "utf8");
+  const searchPath = join(output, "search/manifest.json.gz");
+  const beforeSearch = await readGzip(searchPath);
   assert.equal((await readdir(join(output, "bodies"))).length, 1);
   const rootManifest = await readFile(manifest, "utf8");
   await writeExport(child, [[record]]);
@@ -103,7 +103,7 @@ test("discovery accepts manifest-owned directories and rejects missing, nested-o
   failsWith(/Duplicate conversation URL \/private\/exports\/#\?c=chatgpt\/conventional/);
   await writeFile(manifest, rootManifest);
   assert.deepEqual(await readBody(output, "chatgpt/conventional"), before);
-  assert.equal(await readFile(searchPath, "utf8"), beforeSearch);
+  assert.equal(await readGzip(searchPath), beforeSearch);
   assert.equal(await readFile(join(sites, "export_manifest.json"), "utf8"), sitesManifest);
 });
 
@@ -154,17 +154,17 @@ test("multiple exports preserve every page, isolate attachments, and update the 
   async function list(ids: string[]) {
     const listDirectory = join(output, "list");
     const hash = (await readdir(listDirectory)).find((name) => /^[a-f0-9]{16}$/.test(name))!;
-    const json: ListDocument[] = JSON.parse(await readFile(join(listDirectory, hash, `1-${ids.length}.json`), "utf8"));
+    const json: ListDocument[] = JSON.parse(await readGzip(join(listDirectory, hash, `1-${ids.length}.json.gz`)));
     assert.deepEqual(json.map(({ id, url }) => [id, url]), ids.map((id) => [id, url(id)]));
   }
   await list(ordered);
   const searchDirectory = join(output, "search");
   async function searchFor(term: string) {
-    const manifest: SearchManifest = JSON.parse(await readFile(join(searchDirectory, "manifest.json"), "utf8"));
+    const manifest: SearchManifest = JSON.parse(await readGzip(join(searchDirectory, "manifest.json.gz")));
     const details: ConversationDetails[] = (await Promise.all(manifest.details.map(async (file) =>
-      JSON.parse(await readFile(join(searchDirectory, file), "utf8"))))).flat();
+      JSON.parse(await readGzip(join(searchDirectory, file)))))).flat();
     const indexes = await Promise.all(manifest.text.map(async ({ file }) =>
-      restoreIndex<number>("text", await readFile(join(searchDirectory, file), "utf8"))));
+      restoreIndex<number>("text", await readGzip(join(searchDirectory, file)))));
     return intersectPostings(await collectPostings([term], async () => indexes)).map(({ id }) => details[id].url).sort();
   }
   assert.deepEqual(await searchFor("upperneedle"), [url("chatgpt/shared")]);
@@ -249,7 +249,7 @@ async function exerciseMultipleExports(base: string, ordered: string[]) {
 
 async function checkBrowsing(output: string, work: string, ordered: string[]) {
   const media: Record<string, string> = {
-    ".js": "text/javascript", ".css": "text/css", ".html": "text/html", ".json": "application/json",
+    ".js": "text/javascript", ".css": "text/css", ".html": "text/html", ".gz": "application/gzip",
     ".wasm": "application/wasm",
   };
   for (const browser of await findBrowsers(search)) {
