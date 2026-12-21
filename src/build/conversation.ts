@@ -121,6 +121,7 @@ export async function renderConversation(
     const content = conversation.source === "chatgpt" && message.role === "assistant"
       ? await renderRich(message.markdown, {
         scope: id, markdown, protectedRanges: markdownCodeRanges, references: message.references ?? [], permalink,
+        media: message.media ?? [], mediaPage: publicPath(base, "/media.html"),
         attachment: localAttachment,
         math: (source, display) => deferMath({ source, display, location: permalink(id), fallback: `<code>${h(source)}</code>` }),
         code: async (source, language) => `<div class="code-block"><button type="button" class="js-only copy-code" data-i18n="copyCode">${english.copyCode}</button>${

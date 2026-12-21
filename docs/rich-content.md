@@ -11,3 +11,5 @@ Cards, boxes, rows, columns, grids, lists, and tables can contain other componen
 The build renders charts and SVG from saved data. Charts include an expandable data table. SVG attributes and references are scoped to each drawing. Inline and display math use the viewer's MathJax pipeline.
 
 The build-time expression grammar accepts literal values, local declarations, property reads, selected numeric and string operations, conditions, repetitions, and template literals. Expressions outside that grammar leave a readable fallback and the original text available for inspection.
+
+Media components use saved attachments and exported metadata where available. Remote image previews load through a separate page with a no-referrer policy. Image queries, names, prices, locations, and saved destinations remain visible when the export lacks a retrievable image or service response. Location links use the saved URL or coordinates. The viewer does not query a product catalog or run an image search to fill gaps in the archive.

@@ -1,3 +1,5 @@
+import type { MediaResource } from "../rich/media.ts";
+
 export type Source = "chatgpt" | "codex";
 export type TurnStatus = "completed" | "interrupted" | "failed";
 
@@ -39,6 +41,7 @@ export interface Message {
   status?: TurnStatus;
   attachments: Attachment[];
   references?: Reference[];
+  media?: MediaResource[];
   excerpts?: CodeExcerpt[];
   pulls?: PullRequest[];
 }

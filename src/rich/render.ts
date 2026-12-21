@@ -4,9 +4,12 @@ import { escapeHtml as h } from "../templates/html.ts";
 import { english } from "../client/labels.ts";
 import { label } from "../templates/shared.ts";
 import type { Attributes, RichNode, RichTag, LegacyToken } from "./parser.ts";
-import { parseRich, richCandidate } from "./parser.ts";
+import { mediaTags, parseRich, richCandidate } from "./parser.ts";
 import { literal } from "./values.ts";
 import { layoutBlock, layoutElement, layoutIcon, layoutInlineChildren, layoutStyle, layoutTags } from "./layout.ts";
+import type { MediaContext } from "./media.ts";
+import { mediaToken, renderMedia } from "./media.ts";
+import { record } from "./values.ts";
 import { renderChart } from "./chart.ts";
 import { svgAttributes, svgTags } from "./svg.ts";
 import { attributesOf, materialize, structure } from "./template.ts";
@@ -20,14 +23,13 @@ export interface RenderedRich {
   rich?: boolean;
 }
 
-export interface RichContext {
+export interface RichContext extends Omit<MediaContext, "uniqueToken"> {
   markdown: (source: string, scope: string, fragments?: MarkdownFragments) => Promise<RenderedRich>;
   code: (source: string, language: string) => Promise<string>;
   math: (source: string, display: boolean) => string;
   protectedRanges: (source: string) => { start: number; end: number }[];
   references: Reference[];
   permalink: (anchor: string) => string;
-  attachment: (source: string) => { href: string; image: boolean; name: string } | undefined;
   scope: string;
 }
 
@@ -101,8 +103,8 @@ function citations(node: RichTag | LegacyToken, ctx: RichContext) {
 }
 
 const isBlock = (node: Exclude<RichNode, { type: "text" }>) =>
-  node.type === "tag" && (["CodeBlock", "WritingBlock", "svg", "Chart"].includes(node.name) ||
-    layoutBlock(node.name) || node.name === "math" && attributesOf(node).display === true);
+  node.type === "token" ? mediaToken(node.name) || node.name === "genui" && Object.hasOwn(record(json(node.payload)), "map_widget") : node.type === "tag" && (["CodeBlock", "WritingBlock", "svg", "Chart"].includes(node.name) ||
+    mediaTags.has(node.name) || layoutBlock(node.name) || node.name === "math" && attributesOf(node).display === true);
 
 function renderSvg(node: RichTag, scope: string) {
   const text: string[] = [];
@@ -142,6 +144,15 @@ export async function renderRich(source: string, ctx: RichContext): Promise<Rend
   let prefix = "archiverichplaceholder";
   while (source.includes(prefix)) prefix += "x";
   let serial = 0;
+  const tokenCounts = new Map<string, number>();
+  function countTokens(children: RichNode[]) {
+    for (const child of children) {
+      if (child.type === "tag") countTokens(child.children);
+      if (child.type === "token") tokenCounts.set(child.name, 1 + (tokenCounts.get(child.name) ?? 0));
+    }
+  }
+  countTokens(parsed);
+  const media = { ...ctx, uniqueToken: (name: string) => tokenCounts.get(name) === 1 };
 
   async function renderNodes(children: RichNode[], scope: string, inline = false, parent?: string): Promise<RenderedRich> {
     let markdown = "";
@@ -179,8 +190,35 @@ export async function renderRich(source: string, ctx: RichContext): Promise<Rend
       const text = display(node.result);
       return { ...empty, text, html: node.failed ? sourceDetails(node.source, true) : h(text) };
     }
+    const external = renderMedia(node, media);
+    if (external) return { ...empty, ...external };
     if (node.type === "token") {
       if (["cite", "filecite"].includes(node.name)) return { ...empty, html: citations(node, ctx) };
+      if (node.name === "genui") {
+        const payload = record(json(node.payload));
+        const citation = record(payload.citation ?? payload.citations ?? payload);
+        const ref = typeof citation.ref === "string" ? citation.ref : undefined;
+        const refs = Array.isArray(citation.refs) ? citation.refs.filter((v) => typeof v === "string") : undefined;
+        if (ref || refs?.length) {
+          const tag: RichTag = { type: "tag", name: "Cite", attributes: { ...(ref ? { ref } : {}),
+            ...(refs ? { refs: { expression: JSON.stringify(refs) } } : {}) }, children: [], source: node.source, start: node.start };
+          return { ...empty, html: citations(tag, ctx) };
+        }
+        const map = record(payload.map_widget);
+        if (Array.isArray(map.points)) {
+          const tag: RichTag = { type: "tag", name: "MapWidgetV2", attributes: {}, resolved: { points: map.points },
+            source: node.source, start: node.start, children: [] };
+          const recovered = renderMedia(tag, media);
+          if (recovered) return { ...empty, ...recovered, text: [recovered.text, display(map.answer)].filter(Boolean).join(" ") };
+        }
+        const math = record(payload.math_block_widget_always_prefetch_v2).content;
+        if (typeof math === "string") return { ...empty, html: ctx.math(math, false) };
+        const pronunciation = Object.entries(payload).find(([name]) => name.includes("pronunciation"))?.[1];
+        const details = record(pronunciation ?? payload.suggest_automation);
+        const summary = [details.content ?? details.source_text ?? details.label, details.pronunciation_hint]
+          .filter((part): part is string => typeof part === "string").join(" · ");
+        if (summary) return { ...empty, text: summary, html: link(h(summary), undefined, "rich-link") };
+      }
       const text = legacyLabel(node);
       const u = ["url", "link_title"].includes(node.name) ? webUrl(node.payload.split("").at(-1)) : undefined;
       return { ...empty, text, html: text ? link(h(text), u, "rich-link") : sourceDetails(node.source, true) };

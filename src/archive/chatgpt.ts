@@ -1,6 +1,7 @@
 import { uniqueAttachments } from "./attachments.ts";
 import type { Attachments } from "./attachments.ts";
 import type { Attachment, Conversation, Message } from "./types.ts";
+import { restoreMedia } from "../rich/media.ts";
 import { restoreReferences } from "../rich/references.ts";
 import type { SourceRef } from "../rich/references.ts";
 import { dateString, pathSegment, requireId } from "./types.ts";
@@ -74,14 +75,19 @@ function restoreMessage(id: string, raw: RawMessage, conversation: RawConversati
       else if (part) addPart(part);
     }
   }
+  const markdown = parts.join("\n\n");
+  const media = role === "assistant" && /[<]/.test(markdown) ? restoreMedia(references) : undefined;
+  for (const group of media ?? []) {
+    for (const image of group.items) if (image.pointer) attachments.push(files.resolve(image.pointer, image.name));
+  }
   const thread = conversation.conversation_id ?? conversation.id!;
   attachments.push(...files.forMessage(thread, raw.id ?? id));
   if (!parts.some((part) => part.trim()) && !attachments.length) return;
-  const markdown = parts.join("\n\n");
   return {
     id: pathSegment(id), role, markdown,
     references: role === "assistant" ? restoreReferences(markdown, references,
       (meta?.search_result_groups ?? []).flatMap((group) => group.entries ?? [])) : undefined,
+    media: media?.length ? media : undefined,
     date: dateString(raw.create_time),
     model: role === "assistant" ? meta?.model_slug ?? conversation.default_model_slug : undefined,
     attachments: uniqueAttachments(attachments),

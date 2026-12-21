@@ -159,3 +159,35 @@ test("rejects unsupported static execution and preserves recoverable content", a
   assert.match(result.html, /data-i18n="richUnavailable"/);
   assert.doesNotMatch(result.search.body, /globalThis|constructor|chartType/);
 });
+
+test("restores media from metadata, handles older tokens, and keeps useful fallbacks", async () => {
+  const result = await renderRichFixture([
+    '<AsyncImageGroup query={["Test landscape","Unavailable vista"]} aspectRatio="4:3" layout="grid"/>',
+    '<AsyncImage query="An export without pixels" aspectRatio="16:9" maxWidth={240}/>',
+    '<MapWidgetV2 title="Places to visit" points={[{ref:"turn0local0"}, {id:"point-two",name:"Second place",address:"10 Test Lane"}]} carousel/>',
+    'products{"selections":["turn0product0"]}',
+    'product_entity["product","Synthetic gadget"]',
+    'videoArchived clipturn0video0',
+    'navlistArticlesturn0news0',
+    'genui{"citation":{"ref":"turn0search0"}}',
+    'genui{"unavailable_widget":{"type_id":"internal-value"}}',
+  ].join("\n\n"), { content_references: [
+    { type: "image_group", images: [{ image_search_query: "Test landscape",
+      image_result: { title: "A saved image result", thumbnail_url: "https://example.test/image.png" } }] },
+    { type: "map", entities: [{ id: "turn0local0", name: "First place", latitude: 12.3, longitude: -45.6 }] },
+    { type: "products", products: [{ title: "Synthetic gadget", url: "https://example.test/product",
+      price: "$20", cite: "turn0product0" }] },
+    { type: "video", title: "Archived clip", url: "https://example.test/video" },
+    { type: "nav_list", items: [{ title: "First article", url: "https://example.test/article" }] },
+    { type: "webpage", refs: ["turn0search0"], title: "Source label", url: "https://example.test/source" },
+  ] });
+  assert.match(result.html, /<iframe class="rich-media-image"[^>]*sandbox="allow-scripts"[^>]*src="\/archive\/media\.html#/);
+  assert.match(result.html, /data-i18n="imageUnavailable"/);
+  assert.match(result.html, /href="https:\/\/www.openstreetmap.org\/\?mlat=12\.3&amp;mlon=-45\.6[^"]*"/);
+  assert.match(result.html, /href="https:\/\/example.test\/product"[^>]*>Synthetic gadget<\/a>/);
+  assert.match(result.html, /href="https:\/\/example.test\/video"[^>]*>Archived clip<\/a>/);
+  assert.match(result.html, /href="https:\/\/example.test\/article"[^>]*>First article<\/a>/);
+  assert.match(result.html, /class="rich-citation"[^>]*>Source label<\/a>/);
+  assert.match(result.search.body, /An export without pixels[\s\S]*Second place[\s\S]*Synthetic gadget/);
+  assert.doesNotMatch(result.search.body, /turn0|internal-value|unavailable_widget|AsyncImage/);
+});

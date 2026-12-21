@@ -432,3 +432,22 @@ dialog::backdrop { background: var(--backdrop); }
   margin-inline-end: .3em;
   border-radius: 2px;
 }
+
+.rich-media {
+  max-width: 100%;
+  margin-block: 1rem;
+  border: 1px solid var(--line);
+  border-radius: .75rem;
+  padding: .75rem;
+}
+
+.rich-media > header { font-weight: 650; }
+.rich-media > ul { display: grid; gap: .7rem; list-style: none; padding: 0; margin-block: .5rem 0; }
+.rich-media:is(.rich-media-images, .rich-media-products) > ul {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 10rem), 1fr));
+}
+.rich-media > ul > li { min-width: 0; overflow-wrap: anywhere; }
+.rich-media-image { display: block; width: 100%; max-width: 100%; border: 0; border-radius: .45rem; background: var(--panel); }
+.rich-media img.rich-media-image { object-fit: contain; max-height: 22rem; }
+.rich-media-detail, .rich-media-status { display: block; font-size: .87em; color: var(--muted); }
+.rich-media-price { display: block; font-weight: 650; }

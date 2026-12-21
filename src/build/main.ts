@@ -19,6 +19,7 @@ import { buildRuns, streamShards } from "../search/merge.ts";
 import { cleanSearchCache, segmentBatches } from "../search/segmentation.ts";
 import { searchKinds } from "../search/types.ts";
 import type { SearchDocument } from "../search/types.ts";
+import { mediaPage } from "../templates/media.ts";
 import { archiveShell } from "../templates/pages.ts";
 import { publishAttachments, resolveAttachments } from "./attachments.ts";
 import { headersFile, pagesHeaders } from "./cache-policy.ts";
@@ -48,6 +49,11 @@ async function writeAssets(directory: string, listData: ListData, bodyMap: strin
   // Join all writers even when one write fails, before staging can be removed.
   const writes = await Promise.allSettled([
     copyFile(join(root, "src/styles/site.css"), join(assets, "site.css")),
+    writeFile(join(directory, "media.html"), mediaPage()),
+    build({
+      absWorkingDir: root, entryPoints: ["src/client/rich-media.ts"], bundle: true, format: "iife",
+      platform: "browser", target, outfile: join(assets, "rich-media.js"), minify: true, logLevel: "warning",
+    }),
     build({
       absWorkingDir: root, entryPoints: { site: "src/client/site.ts", "search-worker": "src/client/search-worker.ts" },
       bundle: true, format: "esm", platform: "browser", target,

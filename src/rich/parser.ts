@@ -33,7 +33,8 @@ export interface LegacyToken {
 
 const inlineTags = new Set(["Cite", "FileCite", "Link", "Entity", "FollowUp"]);
 const rawTags = new Set(["CodeBlock"]);
-const tags = new Set([...inlineTags, ...rawTags, ...layoutTags, "WritingBlock", "math", "Chart"]);
+export const mediaTags = new Set(["AsyncImage", "AsyncImageGroup", "MapWidgetV2"]);
+const tags = new Set([...inlineTags, ...rawTags, ...layoutTags, ...mediaTags, "WritingBlock", "math", "Chart"]);
 export const richCandidate = /[<]|\{@body\b/;
 
 function quotedEnd(source: string, start: number): number {
