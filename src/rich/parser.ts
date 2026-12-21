@@ -1,9 +1,10 @@
-import { bindingTags, scriptTags } from "./widget-tags.ts";
-import { svgTags } from "./svg.ts";
+import { bindingTags } from "./widget-tags.ts";
 import { layoutTags } from "./layout.ts";
+import { closingTag as closing, expressionEnd, legacyMarker as marker, matchAt, openingTag, rawTags, richCandidate, voidTags } from "./markup.ts";
+import type { Attributes } from "./markup.ts";
+export { expressionEnd, mediaTags, richCandidate } from "./markup.ts";
+export type { Attribute, Attributes } from "./markup.ts";
 
-export type Attribute = string | true | { expression: string };
-export type Attributes = Record<string, Attribute>;
 export type RichNode = { type: "text"; value: string } | RichTag | LegacyToken | RichExpression;
 export interface RichExpression {
   type: "expression";
@@ -30,110 +31,6 @@ export interface LegacyToken {
   payload: string;
   source: string;
   start: number;
-}
-
-const inlineTags = new Set(["Cite", "FileCite", "Link", "Entity", "FollowUp"]);
-const rawTags = new Set(["CodeBlock", "AppBlock", "script", "style"]);
-export const mediaTags = new Set(["AsyncImage", "AsyncImageGroup", "MapWidgetV2"]);
-const tags = new Set([...inlineTags, ...rawTags, ...layoutTags, ...mediaTags, ...bindingTags, "WritingBlock", "math", "Chart"]);
-export const richCandidate = /[<]|\{@body\b/;
-
-function quotedEnd(source: string, start: number): number {
-  const quote = source[start];
-  for (let i = start + 1; i < source.length; i++) {
-    if (source[i] === "\\") i++;
-    else if (source[i] === quote) return i + 1;
-    else if (quote === "`" && source.startsWith("${", i)) {
-      const end = expressionEnd(source, i + 1);
-      if (end < 0) return -1;
-      i = end - 1;
-    }
-  }
-  return -1;
-}
-
-function regexpEnd(source: string, start: number) {
-  let inClass = false;
-  for (let i = start + 1; i < source.length; i++) {
-    const char = source[i];
-    if (char === "\\") i++;
-    else if (char === "[") inClass = true;
-    else if (char === "]") inClass = false;
-    else if (char === "\n" || char === "\r") return -1;
-    else if (char === "/" && !inClass) return i + 1;
-  }
-  return -1;
-}
-
-export function expressionEnd(source: string, start: number): number {
-  let depth = 1;
-  const closingDirective = /^\/(?:if|each)(?=\s|})/.test(source.slice(start + 1, start + 8));
-  for (let i = start + 1; i < source.length; i++) {
-    const char = source[i];
-    if (char === '"' || char === "'" || char === "`") {
-      const end = quotedEnd(source, i);
-      if (end < 0) return -1;
-      i = end - 1;
-    } else if (char === "/" && source[i + 1] === "/") {
-      const end = source.indexOf("\n", i + 2);
-      if (end < 0) return -1;
-      i = end;
-    } else if (char === "/" && source[i + 1] === "*") {
-      const end = source.indexOf("*/", i + 2);
-      if (end < 0) return -1;
-      i = end + 1;
-    } else if (char === "/" && !(closingDirective && i === start + 1) && /(?:[=(:,;!?&|{\[]|\b(?:return|throw|case|yield))\s*$/.test(source.slice(Math.max(start, i - 60), i))) {
-      const end = regexpEnd(source, i);
-      if (end > i) i = end - 1;
-    } else if (char === "{") depth++;
-    else if (char === "}" && --depth === 0) return i + 1;
-  }
-  return -1;
-}
-
-const namePattern = /[a-zA-Z][\w:-]*/y;
-const spacePattern = /\s*/y;
-function matchAt(pattern: RegExp, source: string, start: number) {
-  pattern.lastIndex = start;
-  return pattern.exec(source)?.[0];
-}
-
-function openingTag(source: string, start: number, svg: boolean, widget: boolean) {
-  const name = matchAt(namePattern, source, start + 1);
-  if (!name || scriptTags.has(name) && !widget || !(tags.has(name) || (svg ? svgTags.has(name) : name === "svg")) || !/[\s/>]/.test(source[start + 1 + name.length] ?? "")) return;
-  const attributes: Attributes = Object.create(null);
-  let i = start + name.length + 1;
-  for (;;) {
-    i += matchAt(spacePattern, source, i)!.length;
-    if (source.startsWith("/>", i)) return { name, attributes, end: i + 2, selfClosing: true };
-    if (source[i] === ">") return { name, attributes, end: i + 1, selfClosing: false };
-    const key = matchAt(namePattern, source, i);
-    if (!key) return;
-    i += key.length;
-    i += matchAt(spacePattern, source, i)!.length;
-    if (source[i] !== "=") {
-      attributes[key] = true;
-      continue;
-    }
-    i++;
-    i += matchAt(spacePattern, source, i)!.length;
-    if (source[i] === "'" || source[i] === '"') {
-      const end = quotedEnd(source, i);
-      if (end < 0) return;
-      attributes[key] = source.slice(i + 1, end - 1);
-      i = end;
-    } else if (source[i] === "{") {
-      const end = expressionEnd(source, i);
-      if (end < 0) return;
-      attributes[key] = { expression: source.slice(i + 1, end - 1).trim() };
-      i = end;
-    } else {
-      const value = matchAt(/[^\s<>=/]+/y, source, i);
-      if (!value) return;
-      attributes[key] = value;
-      i += value.length;
-    }
-  }
 }
 
 // Markdown can classify an entire custom container as HTML, hiding its code
@@ -180,9 +77,6 @@ function mathSpanEnd(source: string, start: number) {
   }
   if (end > start + 2 && (opening !== "\\(" || !source.slice(start + 2, end).includes("\n"))) return end + 2;
 }
-
-const marker = /([\w]+)(?:([^]*))?/y;
-const closing = /<\/([a-zA-Z][\w:-]*)\s*>/y;
 
 export function parseRich(source: string, protectedRanges: { start: number; end: number }[] = []): RichNode[] {
   if (!richCandidate.test(source)) return [{ type: "text", value: source }];
@@ -289,7 +183,7 @@ export function parseRich(source: string, protectedRanges: { start: number; end:
         cursor = stop + open.name.length + 3;
         tag.source = source.slice(i, cursor);
       } else tag.incomplete = true;
-    } else if (!open.selfClosing && !["Cite", "FileCite", "FollowUp", "divider", "spacer", "icon", "Chart", "img", "link", "input"].includes(open.name)) {
+    } else if (!open.selfClosing && !voidTags.has(open.name)) {
       stack.push({ tag, parent: nodes, openingEnd: open.end });
       nodes = tag.children;
     }
