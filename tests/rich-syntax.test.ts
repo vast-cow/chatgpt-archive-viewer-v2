@@ -95,3 +95,39 @@ test("recovers after malformed markup and limits recursive parsing", () => {
   assert.ok(nodes.some((node) => node.type === "heading"));
   assert.ok(nodes.some((node) => node.type === "text" && node.value === "Final text"));
 });
+
+
+test("keeps a closing tag inside a multiline CRLF code span", () => {
+  const tree = parseAssistant("<box>\r\n  `example\r\n  </box>`\r\n  <caption>After the example</caption>\r\n</box>");
+  const nodes = [...walk(tree)];
+  assert.ok(nodes.some((node) => node.type === "inlineCode" && node.value.includes("</box>")));
+  assert.deepEqual(nodes.flatMap((node) => node.type === "chatTag" ? [node.name] : []), ["box", "caption"]);
+});
+
+test("excludes outdented raw code from layout indentation and preserves the code", () => {
+  const tree = parseAssistant([
+    "<grid columns={2}>",
+    "    <grid-item>",
+    "        <box>",
+    "            ### Code example",
+    "",
+    "            <CodeBlock language='python'>",
+    "if enabled:",
+    "    print(enabled)",
+    "            </CodeBlock>",
+    "            <caption>Still in the panel</caption>",
+    "        </box>",
+    "    </grid-item>",
+    "</grid>",
+  ].join("\n"));
+  const tags = [...walk(tree)].filter((node) => node.type === "chatTag");
+  assert.deepEqual(tags.map(({ name }) => name), ["grid", "grid-item", "box", "CodeBlock", "caption"]);
+  assert.equal(tags[3].raw?.split("\n").slice(1, 3).join("\n"), "if enabled:\n    print(enabled)");
+});
+
+test("prefers an indented code example after an inline introduction", () => {
+  const tree = parseAssistant("<box>Example:\n\n    <AppBlock>sample</AppBlock>\n</box>");
+  const nodes = [...walk(tree)];
+  assert.ok(nodes.some((node) => node.type === "code" && node.value === "<AppBlock>sample</AppBlock>"));
+  assert.deepEqual(nodes.flatMap((node) => node.type === "chatTag" ? [node.name] : []), ["box"]);
+});

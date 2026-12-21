@@ -1,4 +1,4 @@
-import { closingTag, directiveName, expressionEnd, matchAt, openingTag, rawTags, voidTags } from "./markup.ts";
+import { closingTag, directiveName, expressionEnd, legacyQuote, matchAt, openingTag, rawTags, voidTags } from "./markup.ts";
 
 export const nestingLimit = 48;
 
@@ -17,29 +17,47 @@ function stripIndent(line: string, width: number) {
   return " ".repeat(Math.max(0, indent - width)) + line.slice(end);
 }
 
-export function dedent(body: string, openingIndent: number) {
+export function dedent(body: string, openingIndent: number, directIndent?: number, rawLines: [number, number][] = []) {
   const lines = body.split(/(\r\n|\r|\n)/);
-  let common = Infinity;
-  for (let i = 2; i < lines.length; i += 2) {
-    if (lines[i].trim()) common = Math.min(common, columns(/^[ \t]*/.exec(lines[i])![0]));
+  let common = directIndent ?? Infinity;
+  if (directIndent === undefined) {
+    for (let i = 2; i < lines.length; i += 2) {
+      if (lines[i].trim()) common = Math.min(common, columns(/^[ \t]*/.exec(lines[i])![0]));
+    }
   }
   if (common === Infinity) return body.trim() ? body.trimStart() : "";
   // A lone region separated from its opener by a blank line can be an
   // indented example. Retain the Markdown code indentation in that case.
-  if (!lines[0].trim() && lines.length > 3 && !lines[2].trim() && common >= openingIndent + 4) {
+  if (lines.length > 3 && !lines[2].trim() && common >= openingIndent + 4) {
     common = openingIndent;
   }
-  for (let i = 2; i < lines.length; i += 2) lines[i] = stripIndent(lines[i], common);
+  let raw = 0;
+  for (let i = 2; i < lines.length; i += 2) {
+    const line = i / 2;
+    while (rawLines[raw] && rawLines[raw][1] < line) raw++;
+    const range = rawLines[raw];
+    if (!range || line < range[0]) lines[i] = stripIndent(lines[i], common);
+  }
   lines[0] = lines[0].trimStart();
   return lines.join("");
 }
 
-type Frame = { close: string; indent: number; base: number; start: number; elseStart?: number; elseEnd?: number };
-type Boundary = { start: number; end: number; elseStart?: number; elseEnd?: number };
-const triggers = /[<{`~$\\\r\n]/g;
+type Frame = {
+  close: string; indent: number; base: number; start: number;
+  indentAt?: number; thenIndentAt?: number; elseStart?: number; elseEnd?: number;
+};
+type Boundary = { start: number; end: number };
+export interface ContainerBoundary extends Boundary {
+  indentAt?: number;
+  elseStart?: number;
+  elseEnd?: number;
+  fallbackIndentAt?: number;
+  raw: Boundary[];
+}
+const triggers = /[<{`~$\\\r\n]/g;
 const newLine = /\r\n|\r|\n/g;
 const directiveEnd = /\/(?:if|each)\s*}/y;
-const paragraphEnd = /(?:\r\n|\r|\n)[ \t]*(?:\r\n|\r|\n)/g;
+const paragraphEnd = /(?:\r?\n|\r(?!\n))[ \t]*(?:\r?\n|\r(?!\n))/g;
 
 function lineEnd(source: string, start: number) {
   newLine.lastIndex = start;
@@ -47,21 +65,39 @@ function lineEnd(source: string, start: number) {
 }
 
 export function rawClose(source: string, start: number, name: string): Boundary | undefined {
-  const pattern = new RegExp(`</${name}[ \\t]*>`, "g");
-  pattern.lastIndex = start;
-  const close = pattern.exec(source);
-  return close && { start: close.index, end: pattern.lastIndex } || undefined;
+  const innerRaw = /<(script|style)(?=[\s/>])/ig;
+  const closing = new RegExp(`</${name}[ \\t]*>`, "g");
+  closing.lastIndex = start;
+  let close = closing.exec(source);
+  if (name === "AppBlock") {
+    innerRaw.lastIndex = start;
+    for (let inner = innerRaw.exec(source); close && inner && inner.index < close.index; inner = innerRaw.exec(source)) {
+      const opening = /<[^>]*>/y;
+      const value = matchAt(opening, source, inner.index);
+      if (!value || value.endsWith("/>")) continue;
+      const next = new RegExp(`</${inner[1]}[ \\t]*>`, "ig");
+      next.lastIndex = inner.index + value.length;
+      if (!next.exec(source)) return;
+      innerRaw.lastIndex = next.lastIndex;
+      if (next.lastIndex > close.index) {
+        closing.lastIndex = next.lastIndex;
+        close = closing.exec(source);
+      }
+    }
+  }
+  if (close) return { start: close.index, end: closing.lastIndex };
 }
 
-function codeEnd(source: string, start: number, atLineStart: boolean) {
+function codeEnd(source: string, start: number, atLineStart: boolean, base: number) {
   const run = matchAt(source[start] === "`" ? /`+/y : /~+/y, source, start)!;
   if (run.length >= 3 && atLineStart) {
     const line = lineEnd(source, start);
     if (run[0] === "~" || !source.slice(start + run.length, line).includes("`")) {
-      const fence = /(?:\r\n|\r|\n)[ \t]*(?:>[ \t]*)*(`{3,}|~{3,})[ \t]*(?=\r|\n|$)/g;
+      const fence = /(?:\r\n|\r|\n)([ \t]*(?:>[ \t]*)*)(`{3,}|~{3,})[ \t]*(?=\r|\n|$)/g;
       fence.lastIndex = line;
       for (let match = fence.exec(source); match; match = fence.exec(source)) {
-        if (match[1][0] === run[0] && match[1].length >= run.length) return fence.lastIndex;
+        const indent = columns(match[1].split(">").at(-1)!);
+        if (match[2][0] === run[0] && match[2].length >= run.length && indent <= base + 3) return fence.lastIndex;
       }
       return source.length;
     }
@@ -98,10 +134,11 @@ const quoteOrLink = /<(?:[a-z][a-z\d+.-]{1,31}:[^<>\s]*|[^<>\s@]+@[^<>\s@]+)>|<!
 // Find a closing delimiter while the micromark construct is open. This
 // lookahead is local to a candidate construct. Its Markdown body is parsed
 // separately at the indentation established by the container.
-export function containerClose(source: string, start: number, name: string, indent: number, svg: boolean, widget: boolean): Boundary | undefined {
+export function containerClose(source: string, start: number, name: string, indent: number, svg: boolean, widget: boolean): ContainerBoundary | undefined {
   const root: Frame = { close: name, indent, base: Infinity, start };
   if (!source.includes(name[0] === "/" ? "{" + name : "</" + name, start)) return;
   const stack = [root];
+  const raw: Boundary[] = [];
   const nextTrigger = new RegExp(triggers);
   let blank = false;
   let previousCode = false;
@@ -116,24 +153,33 @@ export function containerClose(source: string, start: number, name: string, inde
     const frame = stack.at(-1)!;
     const char = source[i];
     if (char === "\r" || char === "\n") {
-      if (frame.start !== i) blank = lineContent === i;
+      blank = frame.start !== i && lineContent === i;
       const after = i + matchAt(newlineAt, source, i)!.length;
       const leading = matchAt(prefix, source, after)!;
       lineContent = after + leading.length;
       lineIndent = columns(leading.split(">").at(-1)!);
-      const willClose = source.startsWith(frame.close[0] === "/" ? "{" + frame.close : "</" + frame.close, lineContent);
+      const branchBoundary = frame.close === "/if" && frame.elseStart === undefined &&
+        source[lineContent] === "{" && matchAt(directiveName, source, lineContent + 1) === ":else";
+      const willClose = branchBoundary ||
+        source.startsWith(frame.close[0] === "/" ? "{" + frame.close : "</" + frame.close, lineContent);
       const hasBody = lineContent < source.length && !/[\r\n]/.test(source[lineContent]);
       const base = frame.base === Infinity ? frame.indent : frame.base;
-      if (hasBody && (blank || previousCode) && lineIndent >= base + 4 && (!willClose || previousCode)) {
+      if (hasBody && (blank || previousCode) && lineIndent >= base + 4 &&
+          (!willClose || lineIndent > frame.indent + 3)) {
         i = lineEnd(source, lineContent);
         previousCode = true;
         continue;
       }
-      if (hasBody && !willClose) frame.base = Math.min(frame.base, lineIndent);
+      if (hasBody && !willClose && lineIndent < frame.base) {
+        frame.base = lineIndent;
+        frame.indentAt = lineContent;
+      }
       if (hasBody) previousCode = false;
       i = lineContent;
+    } else if (char === "") {
+      i += matchAt(legacyQuote, source, i)?.length ?? 1;
     } else if (char === "`" || char === "~") {
-      i = codeEnd(source, i, i === lineContent || i === start);
+      i = codeEnd(source, i, i === lineContent || i === start, Math.min(frame.base, lineIndent));
     } else if (char === "\\" || char === "$") {
       i = mathEnd(source, i) ?? i + (char === "\\" ? 2 : 1);
     } else if (char === "{") {
@@ -144,14 +190,21 @@ export function containerClose(source: string, start: number, name: string, inde
         continue;
       }
       if (command === "#if" || command === "#each") {
+        if (stack.length >= nestingLimit * 2) return;
         stack.push({ close: "/" + command.slice(1), indent: lineIndent, base: Infinity, start: end });
       } else if (command === ":else" && frame.close === "/if" && frame.elseStart === undefined) {
         frame.elseStart = i;
         frame.elseEnd = end;
+        frame.thenIndentAt = frame.indentAt;
+        frame.indentAt = undefined;
         frame.base = Infinity;
       } else if (command === frame.close && matchAt(directiveEnd, source, i + 1)) {
         stack.pop();
-        if (!stack.length) return { start: i, end, elseStart: frame.elseStart, elseEnd: frame.elseEnd };
+        if (!stack.length) return {
+          start: i, end, raw, elseStart: frame.elseStart, elseEnd: frame.elseEnd,
+          indentAt: frame.elseStart === undefined ? frame.indentAt : frame.thenIndentAt,
+          fallbackIndentAt: frame.elseStart === undefined ? undefined : frame.indentAt,
+        };
       }
       i = end;
     } else {
@@ -164,7 +217,7 @@ export function containerClose(source: string, start: number, name: string, inde
       if (close) {
         const closingName = close.slice(2, -1).trimEnd();
         const index = stack.findLastIndex(({ close }) => close === closingName);
-        if (index === 0) return { start: i, end: i + close.length };
+        if (index === 0) return { start: i, end: i + close.length, indentAt: root.indentAt, raw };
         if (index > 0) stack.length = index;
         i += close.length;
         continue;
@@ -177,8 +230,13 @@ export function containerClose(source: string, start: number, name: string, inde
       }
       i = open.end;
       if (open.selfClosing || voidTags.has(open.name)) continue;
-      if (rawTags.has(open.name)) i = rawClose(source, i, open.name)?.end ?? i;
-      else if (stack.length < nestingLimit * 2) {
+      if (rawTags.has(open.name)) {
+        const body = rawClose(source, i, open.name);
+        if (body) {
+          raw.push({ start: i, end: body.start });
+          i = body.end;
+        }
+      } else if (stack.length < nestingLimit * 2) {
         stack.push({ close: open.name, indent: lineIndent, base: Infinity, start: i });
       } else return;
     }

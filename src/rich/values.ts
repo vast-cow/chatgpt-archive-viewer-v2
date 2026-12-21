@@ -1,4 +1,4 @@
-import type { Attribute } from "./parser.ts";
+import type { Attribute } from "./markup.ts";
 
 export type Data = string | number | boolean | null | Data[] | { [key: string]: Data };
 

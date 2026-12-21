@@ -122,7 +122,7 @@ export async function renderConversation(
         scope: id, references: message.references ?? [], permalink,
         markdown: async (tree, scope, output, inline) => {
           const parsed = analyzeMarkdown({ id: scope, filename: permalink(id), body: message.markdown }, tree, warn, output);
-          const html = await renderMarkdown(parsed, renderers, warn, deferMath, localAttachment, permalink, undefined, output, inline);
+          const html = await renderMarkdown(parsed, renderers, warn, deferMath, localAttachment, permalink, output, inline);
           return { html, text: parsed.search.body, headings: parsed.search.headings, code: parsed.search.code };
         },
         media: message.media ?? [], mediaPage: publicPath(base, "/media.html"), widgetPage: publicPath(base, "/widget.html"),
@@ -166,9 +166,10 @@ export async function renderConversation(
       pulls.push(pullRequest(pr, description.html, diff));
     }
     const messageDate = date(message.date, true);
-    const copy = `<template class="message-source">${h(message.markdown)}</template>`;
+    const originalSource = h(message.markdown).replace(/\r/g, "&#13;");
+    const copy = `<template class="message-source">${originalSource}</template>`;
     const original = "rich" in content && content.rich
-      ? `<details class="rich-source"><summary>${label("richSource")}</summary><pre><code>${h(message.markdown)}</code></pre></details>` : "";
+      ? `<details class="rich-source"><summary>${label("richSource")}</summary><pre><code>${originalSource}</code></pre></details>` : "";
     fragments.push(`<article class="message message-${message.role}" id="${id}" data-message="${h(message.id)}"
       data-parent="${h(message.parent ?? "")}"${inSearch ? "" : " hidden"}>
       <header class="message-header">

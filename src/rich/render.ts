@@ -181,6 +181,7 @@ export async function renderRich(source: string, ctx: RichContext): Promise<Rend
     const external = renderMedia(node, media);
     if (external) return { ...empty, ...external };
     if (node.type === "chatToken") {
+      if (node.name === "quoteEnd") return { ...empty };
       if (["cite", "filecite"].includes(node.name)) return { ...empty, html: citations(node, ctx) };
       if (node.name === "genui") {
         const payload = record(json(node.payload));
@@ -213,6 +214,11 @@ export async function renderRich(source: string, ctx: RichContext): Promise<Rend
     }
     const a = node.attributes;
     if (node.incomplete) return { ...empty, html: sourceDetails(node.source, !node.block) };
+    if (node.name === "legacyQuote") {
+      const content = await renderNodes(node.children, scope, !node.block, node.name, false);
+      const element = node.block ? "blockquote" : "span";
+      return { ...content, html: `<${element} class="rich-quote">${content.html}</${element}>` };
+    }
     if (node.name === "Cite" || node.name === "FileCite") return { ...empty, html: citations(node, ctx) };
     if (node.name === "CodeBlock") {
       const source = (node.raw ?? "").replace(/^\r?\n|\r?\n[ \t]*$/g, "");
@@ -233,19 +239,19 @@ export async function renderRich(source: string, ctx: RichContext): Promise<Rend
     }
     if (node.name === "math") {
       const attributes = attributesOf(node);
-      const value = display(attributes.value ?? attributes.tex) || node.children.map(visibleText).join("").trim();
+      const value = display(attributes.value ?? attributes.tex) || node.raw?.trim();
       return { ...empty, html: value ? ctx.math(value, attributes.display === true) : sourceDetails(node.source, true) };
     }
     if (layoutTags.has(node.name)) {
       const name = node.name;
       const attributes = attributesOf(node);
-      const { element, wrap } = layoutElement(name, attributes, parent);
+      const { element, wrap } = layoutElement(name, attributes, parent, node.block);
       const style = layoutStyle(name, attributes);
       const attrs = ` class="rich-${name}"${style ? ` style="${h(style)}"` : ""}`;
       if (name === "divider") return { ...empty, html: `<hr${attrs}>` };
       if (name === "spacer") return { ...empty, html: `<div${attrs} aria-hidden="true"></div>` };
       if (name === "icon") return { ...empty, html: `<span${attrs} aria-hidden="true">${layoutIcon(attributes.name)}</span>` };
-      const nested = await renderNodes(node.children, scope, layoutInlineChildren(name), name);
+      const nested = await renderNodes(node.children, scope, layoutInlineChildren(name) && element !== "div", name);
       const text = nested.text.trim() || display(attributes.value ?? attributes.text ?? attributes.label);
       const content = nested.html || h(text);
       let html = `<${element}${attrs}>${element === "table" ? `<tbody>${content}</tbody>` : content}</${element}>`;

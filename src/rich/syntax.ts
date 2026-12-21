@@ -1,6 +1,6 @@
 import type { Literal, Parent, Root, RootContent } from "mdast";
 import type { Extension } from "mdast-util-from-markdown";
-import type { Code, Construct, State } from "micromark-util-types";
+import type { Code, Construct, Point, State, Token } from "micromark-util-types";
 import { unified } from "unified";
 import remarkParse from "remark-parse";
 import remarkGfm from "remark-gfm";
@@ -8,7 +8,8 @@ import { blogSyntax, normalizeTree } from "../markdown/syntax.ts";
 import { layoutBlock, layoutTags } from "./layout.ts";
 import { bindingTags } from "./widget-tags.ts";
 import { columns, containerClose, dedent, nestingLimit, rawClose } from "./boundaries.ts";
-import { directiveName, expressionEnd, legacyMarker, matchAt, mediaTags, openingTag, rawTags, voidTags } from "./markup.ts";
+import type { ContainerBoundary } from "./boundaries.ts";
+import { directiveName, expressionEnd, legacyMarker, legacyQuote, matchAt, mediaTags, openingTag, rawTags, voidTags } from "./markup.ts";
 import type { Attributes } from "./markup.ts";
 import { mediaToken } from "./media.ts";
 
@@ -81,40 +82,70 @@ const markdown = unified().use(remarkParse).use(remarkGfm).use(blogSyntax);
 const eol = (code: Code) => code === -5 || code === -4 || code === -3;
 const blockTag = (name: string) => layoutBlock(name) || bindingTags.has(name) || mediaTags.has(name) ||
   ["CodeBlock", "WritingBlock", "svg", "Chart", "math"].includes(name);
-const markerEscape = "\\";
+const escapedMarker = /\\[]/y;
+type TokenSource = {
+  slice: (start: number, end: number) => string;
+  lineAt: (offset: number) => number;
+};
+
+type Lexeme = {
+  end: number;
+  block: boolean;
+  points?: number[];
+  build: (source: string, token: TokenSource) => RootContent;
+};
+
+function boundaryPoints(bodyStart: number, bound: ContainerBoundary) {
+  return [bodyStart, bound.start, bound.indentAt, bound.elseStart, bound.elseEnd, bound.fallbackIndentAt,
+    ...bound.raw.flatMap(({ start, end }) => [start, end])].filter((point) => point !== undefined);
+}
+
 type Frame = { depth: number; svg: boolean; widget: boolean; values: boolean };
 
 function assistantTree(source: string, frame: Frame): Root {
-  const lexemes = new Map<number, { end: number; block: boolean; build: (source: string) => RootContent } | undefined>();
+  const lexemes = new Map<number, Lexeme | undefined>();
+  const positions = new WeakMap<Token, Map<number, Point>>();
 
-  function lex(start: number) {
+  function lex(start: number): Lexeme | undefined {
     const first = source[start];
     const lineStart = Math.max(source.lastIndexOf("\n", start - 1), source.lastIndexOf("\r", start - 1)) + 1;
     const linePrefix = source.slice(lineStart, start);
     const indent = columns(/^[ \t]*/.exec(linePrefix.split(">").at(-1)!)![0]);
-    const buildChildren = (value: string, child: Frame) =>
-      assistantTree(dedent(value, indent), child).children;
+    function buildChildren(token: TokenSource, bodyStart: number, bodyEnd: number, child: Frame,
+      bound: ContainerBoundary, indentAt: number | undefined) {
+      const line = token.lineAt(bodyStart);
+      const rawLines = bound.raw.filter(({ start, end }) => start >= bodyStart && end <= bodyEnd)
+        .map(({ start, end }): [number, number] => [token.lineAt(start) - line + 1, token.lineAt(end) - line]);
+      const directIndent = indentAt === undefined ? undefined :
+        columns(/^[ \t]*/.exec(token.slice(bodyStart, indentAt).split(/\r\n|\r|\n/).at(-1)!)![0]);
+      return assistantTree(dedent(token.slice(bodyStart, bodyEnd), indent, directIndent, rawLines), child).children;
+    }
     if (first === "<") {
       const open = openingTag(source, start, frame.svg, frame.widget);
       if (!open) return;
       const closed = open.selfClosing || voidTags.has(open.name);
       const raw = rawTags.has(open.name);
       if (frame.depth >= nestingLimit && !closed) return;
-      const bound = closed ? undefined : raw ? rawClose(source, open.end, open.name) :
-        containerClose(source, open.end, open.name, indent, frame.svg || open.name === "svg", frame.widget || layoutTags.has(open.name) || bindingTags.has(open.name));
+      const opaque = !closed && raw ? rawClose(source, open.end, open.name) : undefined;
+      const container = !closed && !raw ? containerClose(source, open.end, open.name, indent,
+        frame.svg || open.name === "svg", frame.widget || layoutTags.has(open.name) || bindingTags.has(open.name)) : undefined;
+      const bound = opaque ?? container;
       const end = bound?.end ?? open.end;
-      const block = blockTag(open.name) && (open.name !== "math" || open.attributes.display === true || open.attributes.display === "true" ||
-        typeof open.attributes.display === "object");
-      return { end, block, build: (serialized: string): ChatTag => {
-        const body = bound ? serialized.slice(open.end - start, serialized.lastIndexOf("</")) : "";
+      const blockText = open.name === "text" && !frame.svg && bound &&
+        /(?:\r?\n|\r(?!\n))[ \t]*(?:\r?\n|\r(?!\n))/.test(source.slice(open.end, bound.start));
+      const block = Boolean(blockText) || blockTag(open.name) && (open.name !== "math" || open.attributes.display === true ||
+        open.attributes.display === "true" || typeof open.attributes.display === "object");
+      const points = container ? boundaryPoints(open.end, container) : opaque && [open.end, opaque.start];
+      return { end, block, points, build: (serialized, token): ChatTag => {
         return {
           type: "chatTag", name: open.name, attributes: open.attributes, source: serialized,
-          block, incomplete: !closed && !bound || undefined, raw: raw && bound ? body : undefined,
-          children: raw || !body ? [] : buildChildren(body, {
+          block, incomplete: !closed && !bound || undefined,
+          raw: opaque && token.slice(open.end, opaque.start),
+          children: container ? buildChildren(token, open.end, container.start, {
             depth: frame.depth + 1, svg: frame.svg || open.name === "svg",
             widget: frame.widget || layoutTags.has(open.name) || bindingTags.has(open.name),
             values: frame.values || layoutTags.has(open.name) || bindingTags.has(open.name) || ["svg", "math"].includes(open.name),
-          }),
+          }, container, container.indentAt) : [],
         };
       } };
     }
@@ -128,9 +159,23 @@ function assistantTree(source: string, frame: Frame): Root {
       return { end: legacyMarker.lastIndex, block, build: (raw: string): ChatToken =>
         ({ type: "chatToken", value: raw, name, payload, source: raw, block }) };
     }
+    if (first === "") {
+      const quote = matchAt(legacyQuote, source, start);
+      if (!quote || frame.depth >= nestingLimit) return;
+      const block = /[\r\n]/.test(quote);
+      return { end: start + quote.length, block, build: (raw): ChatTag => ({
+        type: "chatTag", name: "legacyQuote", attributes: {}, source: raw, block,
+        children: assistantTree(dedent(raw.slice(1, -1), indent), { ...frame, depth: frame.depth + 1 }).children,
+      }) };
+    }
+    if (first === "") {
+      return { end: start + 1, block: false, build: (raw): ChatToken =>
+        ({ type: "chatToken", name: "quoteEnd", value: raw, source: raw, payload: "", block: false }) };
+    }
     if (first === "\\") {
-      if (!source.startsWith(markerEscape, start)) return;
-      return { end: start + markerEscape.length, block: false, build: (): RootContent => ({ type: "text", value: "" }) };
+      const escaped = matchAt(escapedMarker, source, start);
+      if (!escaped) return;
+      return { end: start + 2, block: false, build: () => ({ type: "text", value: escaped[1] }) };
     }
     const directive = matchAt(directiveName, source, start + 1);
     if (!directive && !frame.values) return;
@@ -142,12 +187,17 @@ function assistantTree(source: string, frame: Frame): Root {
       if (frame.depth >= nestingLimit) return;
       const bound = containerClose(source, openingEnd, "/" + directive.slice(1), indent, frame.svg, frame.widget);
       const child = { ...frame, depth: frame.depth + 1, values: true };
-      return { end: bound?.end ?? openingEnd, block: true, build: (serialized: string): ChatControl => ({
-        type: "chatControl", name: directive === "#each" ? "each" : "if", value, source: serialized, block: true,
-        incomplete: !bound || undefined,
-        children: bound ? buildChildren(source.slice(openingEnd, bound.elseStart ?? bound.start), child) : [],
-        fallback: bound?.elseEnd === undefined ? [] : buildChildren(source.slice(bound.elseEnd, bound.start), child),
-      }) };
+      return {
+        end: bound?.end ?? openingEnd, block: true,
+        points: bound && boundaryPoints(openingEnd, bound),
+        build: (serialized, token): ChatControl => ({
+          type: "chatControl", name: directive === "#each" ? "each" : "if", value, source: serialized, block: true,
+          incomplete: !bound || undefined,
+          children: bound ? buildChildren(token, openingEnd, bound.elseStart ?? bound.start, child, bound, bound.indentAt) : [],
+          fallback: bound?.elseEnd === undefined ? [] :
+            buildChildren(token, bound.elseEnd, bound.start, child, bound, bound.fallbackIndentAt),
+        }),
+      };
     }
     const block = directive === "@body";
     return { end: openingEnd, block, build: (raw: string): ChatExpression =>
@@ -166,13 +216,17 @@ function assistantTree(source: string, frame: Frame): Root {
           if (!lexemes.has(offset)) lexemes.set(offset, lex(offset));
           const found = lexemes.get(offset);
           if (!found || flow && !found.block) return nok(code);
-          effects.enter("chatSyntax");
+          const token = effects.enter("chatSyntax");
+          const points = new Map<number, Point>();
+          if (found.points) positions.set(token, points);
           let data = false;
           return inside(code);
 
           function inside(code: Code): State | undefined {
-            if (context.now().offset >= found!.end && code !== -1) {
-              if (context.now().offset !== found!.end) return nok(code);
+            const point = context.now();
+            if (found!.points?.includes(point.offset) && code !== -1) points.set(point.offset, point);
+            if (point.offset >= found!.end && code !== -1) {
+              if (point.offset !== found!.end) return nok(code);
               if (data) effects.exit("chatData");
               effects.exit("chatSyntax");
               return flow ? after(code) : ok(code);
@@ -194,11 +248,25 @@ function assistantTree(source: string, frame: Frame): Root {
 
           function after(code: Code): State | undefined {
             if (code === null || eol(code)) return ok(code);
-            if (code !== 32 && code !== -2 && code !== -1) return nok(code);
+            if (code !== 32 && code !== -2 && code !== -1) {
+              effects.enter("paragraph");
+              effects.enter("chunkText", { contentType: "text" });
+              return tail(code);
+            }
             effects.enter("lineSuffix");
             effects.consume(code);
             effects.exit("lineSuffix");
             return after;
+          }
+
+          function tail(code: Code): State | undefined {
+            if (code === null || eol(code)) {
+              effects.exit("chunkText");
+              effects.exit("paragraph");
+              return ok(code);
+            }
+            effects.consume(code);
+            return tail;
           }
         }
       },
@@ -210,7 +278,12 @@ function assistantTree(source: string, frame: Frame): Root {
   const extension: Extension = {
     enter: {
       chatSyntax(token) {
-        this.enter(lexemes.get(token.start.offset)!.build(this.sliceSerialize(token)), token);
+        const lexeme = lexemes.get(token.start.offset)!;
+        const points = positions.get(token);
+        this.enter(lexeme.build(this.sliceSerialize(token), {
+          slice: (start, end) => this.sliceSerialize({ ...token, start: points!.get(start)!, end: points!.get(end)! }),
+          lineAt: (offset) => points!.get(offset)!.line,
+        }), token);
       },
     },
     exit: { chatSyntax(token) { this.exit(token); } },
@@ -221,8 +294,8 @@ function assistantTree(source: string, frame: Frame): Root {
       // HTML flow would consume subsequent Markdown after an unknown opening
       // tag. Inline HTML stays available as escaped literal text.
       disable: { null: ["htmlFlow"] },
-      flow: { 60: flow, 123: flow, 0xe200: flow },
-      text: { 60: text, 92: text, 123: text, 0xe200: text },
+      flow: { 60: flow, 123: flow, 0xe200: flow, 0xe203: flow },
+      text: { 60: text, 92: text, 123: text, 0xe200: text, 0xe203: text, 0xe206: text },
     });
     (data.fromMarkdownExtensions ??= []).push(extension);
   });

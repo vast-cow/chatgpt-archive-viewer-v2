@@ -20,7 +20,8 @@ const fixture = [
   "{@body const doubled = DIL.useMemo(() => value * (mode === 'b' ? 3 : 2), [value, mode])}",
   '<card gap={2}>',
   '<title>Calculation widget</title>',
-  '<text id="total">{`Total ${brace ? doubled : 0}`}</text>',
+  '<text id="total">**{`Total ${brace ? doubled : 0}`}**</text>',
+  '<text id="constant">**{1 + 2}**</text>',
   '<slider aria-label="Synthetic slider" min={1} max={10} step={1} value={value} onChange={setValue}/>',
   '<segmented-control aria-label="Synthetic modes" value={mode} onChange={setMode} options={[{value:"a",label:"A"},{value:"b",label:"B"}]}/>',
   '<radio-group value={mode} onChange={setMode}><radio value="a">Mode A</radio><radio value="b">Mode B</radio></radio-group>',
@@ -36,6 +37,7 @@ const fixture = [
   '<popover><popover-trigger>Open details</popover-trigger><popover-content>Popover example</popover-content></popover>',
   '<svg viewBox="0 0 40 20"><rect x="0" y="0" width={doubled} height="10"/></svg>',
   '<math value={String.raw`\\frac{${doubled}}{2}`}/>',
+  '<math>x^2</math>',
   '<Chart content={{chartType:"bar", yAxisMax:30, xKey:"x", series:[{dataKey:"value"}], data:[{x:"Y",value:doubled}]}}/>',
   '<AppBlock title="Bound example" bind={{doubled}}><p id="binding"></p>',
   '<script>const binding = document.getElementById("binding"); const refresh = () => binding.textContent = "Bound " + globalThis.__bindings.doubled; refresh(); globalThis.__effect(refresh);</script>',
@@ -57,10 +59,11 @@ function inspectSandbox() {
     const inaccessible = (read: () => unknown) => {
       try { read(); return false; } catch { return true; }
     };
-    send({ serial, total: root.querySelector("#total")?.textContent, bound: root.querySelector("#binding")?.textContent,
+    send({ serial, total: root.querySelector("#total strong")?.textContent, bound: root.querySelector("#binding")?.textContent,
       bar: root.querySelector(".rich-svg rect")?.getAttribute("width"),
       chart: root.querySelector(".rich-chart td")?.textContent,
-      math: Boolean(root.querySelector("mjx-container svg")),
+      math: root.querySelectorAll("mjx-container svg").length === 2,
+      constant: root.querySelector("#constant strong")?.textContent,
       mathState: { value: root.querySelector("[data-widget-special=math]")?.outerHTML.slice(0, 300),
         scripts: [...document.scripts].map(x => x.src).filter(Boolean),
         api: typeof (globalThis as typeof globalThis & { MathJax?: { tex2svgPromise?: unknown } }).MathJax?.tex2svgPromise },
@@ -141,6 +144,7 @@ async function exercise(base: string, external: string) {
     report = await query(frame);
   }
   check(report.total === "Total 4" && report.bound === "Bound 4" && report.bar === "4" && report.chart === "4", "Initial state or AppBlock render disagreed");
+  check(report.constant === "3", "A static expression inside a live widget disappeared");
   check(report.math, `Dynamic MathJax output did not render: ${JSON.stringify(report.mathState)} ${widget.querySelector(".rich-widget-error")?.textContent}`);
   check(report.ready === "external API OK" && Number(report.externalPicture) > 0 && report.remoteStyle === "loaded" && report.remoteFont === "yes",
     `External script, API, CSS, font or image failed: ${JSON.stringify(report)} (${external})`);
@@ -320,12 +324,15 @@ setInterval(() => fetch(fixtureOrigin + "/heartbeat"), 120);`);
     }
     if (path === "/runner") {
       response.setHeader("Content-Type", "text/html");
-      return response.end(`<!doctype html><meta charset="utf-8"><iframe style="width:800px;height:690px;border:0" src="${prefix}#?c=chatgpt/widgets"></iframe><script>
-        const viewer = document.querySelector("iframe");
+      return response.end(`<!doctype html><meta charset="utf-8"><body><script>
+        const viewer = document.createElement("iframe");
+        viewer.style.cssText = "width:800px;height:690px;border:0";
         viewer.addEventListener("load", async () => {
           try { await (${exercise.toString()})(${JSON.stringify(prefix)}, ${JSON.stringify(external)}); await fetch("/result", {method:"POST",body:"ok"}); }
           catch (error) { await fetch("/result", {method:"POST",body:String(error) + " " + String(error.stack || "")}); }
         }, {once:true});
+        viewer.src = ${JSON.stringify(prefix + "#?c=chatgpt/widgets")};
+        document.body.append(viewer);
       </script>`);
     }
     if (!path.startsWith(prefix)) return response.writeHead(404).end();

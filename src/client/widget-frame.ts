@@ -22,7 +22,7 @@ interface WidgetView {
   text: (value: unknown) => void;
   fragment: (index: number, fallback: string) => void;
   entries: (value: unknown) => Generator<[number, unknown]>;
-  tag: (name: string, attributes: Values, children: (builder: WidgetView) => void, raw?: string) => void;
+  tag: (name: string, attributes: Values, children: (builder: WidgetView) => void, raw?: string, blockText?: boolean) => void;
 }
 type Execute = (dil: typeof DIL, gen: typeof GenUI, viewer: WidgetView) => void;
 
@@ -141,7 +141,7 @@ function view(parent: Element | DocumentFragment, svg?: { scope: string }, group
         for (const entry of value as Iterable<unknown>) yield [index++, entry];
       }
     },
-    tag(name: string, a: Values, children: (builder: WidgetView) => void, raw?: string) {
+    tag(name: string, a: Values, children: (builder: WidgetView) => void, raw?: string, blockText = false) {
       if (/^markdown:(?:p|em|strong|del|blockquote|li|table|tr|td|a|h[1-6]|[ou]l)$/.test(name)) {
         const element = document.createElement(name.slice("markdown:".length));
         if (element instanceof HTMLAnchorElement && typeof a.href === "string") {
@@ -167,7 +167,7 @@ function view(parent: Element | DocumentFragment, svg?: { scope: string }, group
       }
 
       if (layoutTags.has(name)) {
-        const { element: tag } = layoutElement(name, a, layoutParent);
+        const { element: tag } = layoutElement(name, a, layoutParent, blockText);
         const element = document.createElement(tag);
         element.className = `rich-${name}`;
         element.setAttribute("style", layoutStyle(name, a));
@@ -202,7 +202,7 @@ function view(parent: Element | DocumentFragment, svg?: { scope: string }, group
           specials.set(element, { type: "script", attrs: a, raw: raw ?? "" });
         } else {
           children(child(element));
-          const value = string(a.value ?? a.tex) || element.textContent || "";
+          const value = string(a.value ?? a.tex) || raw?.trim() || element.textContent || "";
           element.textContent = value;
           element.className = isOn(a.display) ? "math math-display" : "math math-inline";
           element.dataset.widgetSpecial = "math";

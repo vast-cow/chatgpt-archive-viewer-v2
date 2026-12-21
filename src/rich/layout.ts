@@ -131,8 +131,9 @@ const icons: Record<string, string> = {
   search: "⌕", clock: "◷", star: "☆", plus: "+", minus: "−",
 };
 
-export function layoutElement(name: string, a: Record<string, unknown>, parent?: string) {
+export function layoutElement(name: string, a: Record<string, unknown>, parent?: string, blockText = false) {
   let element = Object.hasOwn(elements, name) ? elements[name] : "div";
+  if (name === "text" && blockText) element = "div";
   if (name === "list" && (a.ordered === true || a.type === "ordered" || a.type === "number")) element = "ol";
   if (name === "table-cell" && (a.header === true || a.type === "header")) element = "th";
   // A single archived row or cell still has a valid HTML representation.

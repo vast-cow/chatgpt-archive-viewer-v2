@@ -212,7 +212,7 @@ test("keeps nested fenced widget examples inert across blank lines", async () =>
   assert.match(result.search.body, /Visible after the example/);
 });
 
-test("keeps rich placeholders out of adjacent HTML, link targets and TeX", async () => {
+test("keeps adjacent HTML, link targets and TeX independent of component syntax", async () => {
   const result = await renderRichFixture([
     '<box gap={3}>',
     '  <UnknownLogo src="https://example.test/logo"/>',
@@ -226,4 +226,102 @@ test("keeps rich placeholders out of adjacent HTML, link targets and TeX", async
   assert.ok(result.requests.some(({ source }) => source.includes("\\lim_{n\\to\\infty}")));
   assert.doesNotMatch(result.html, /archiverichplaceholder/);
   assert.match(result.search.body, /Visible destination/);
+});
+
+
+test("renders both columns of an indented templated comparison", async () => {
+  const source = [
+    "## Comparison",
+    "",
+    "<grid columns={2}>",
+    ...[
+      ["Sliding windows", '["ab","bc","cd","de","abc","bcd","cde","abcd","bcde"]', "Matches in the middle"],
+      ["Prefixes", '["ab","abc"]', "Matches at the start"],
+    ].flatMap(([title, entries, explanation]) => [
+      "\t<grid-item>",
+      "\t	<box>",
+      "\t		### " + title,
+      "",
+      "\t		<caption>Comparison sample</caption>",
+      "\t		<row>",
+      "\t			{#each " + entries + " as token}",
+      "\t				<box>{token}</box>",
+      "\t			{/each}",
+      "\t		</row>",
+      "\t		<divider/>",
+      "\t		<text>" + explanation + "</text>",
+      "\t	</box>",
+      "\t</grid-item>",
+    ]),
+    "</grid>",
+    "",
+    "Explanatory paragraph after the comparison.",
+  ].join("\r\n");
+  const result = await renderRichFixture(source);
+  const visible = result.html.slice(result.html.indexOf("heading-comparison"), result.html.lastIndexOf('<details class="rich-source">'));
+  assert.match(visible, /class="rich-grid" style="--rich-columns:2"/);
+  assert.equal((visible.match(/class="rich-grid-item"/g) ?? []).length, 2);
+  assert.equal((visible.match(/class="rich-caption"/g) ?? []).length, 2);
+  assert.equal((visible.match(/class="rich-divider"/g) ?? []).length, 2);
+  const tokens = [...visible.matchAll(/class="rich-row"[^>]*>([\s\S]*?)<hr/g)].map(([, row]) =>
+    [...row.matchAll(/class="rich-box"[^>]*><p>([a-z]+)<\/p>/g)].map(([, token]) => token));
+  assert.deepEqual(tokens, [["ab", "bc", "cd", "de", "abc", "bcd", "cde", "abcd", "bcde"], ["ab", "abc"]]);
+  assert.doesNotMatch(visible, /\{#each|&#x3C;(?:grid|box|row)|&lt;(?:grid|box|row)/);
+  assert.match(result.search.headings, /Sliding windows[\s\S]+Prefixes/);
+  assert.match(result.search.body, /Matches in the middle[\s\S]+Matches at the start[\s\S]+Explanatory paragraph/);
+  assert.doesNotMatch(result.search.code, /Comparison sample|Matches in the middle/);
+  const original = [...result.html.matchAll(/<template class="message-source">([^]*?)<\/template>/g)].at(-1)?.[1];
+  const decode = (value: string) => value.replace(/&(?:lt|gt|quot|amp|#13);/g, (entity) =>
+    ({ "&lt;": "<", "&gt;": ">", "&quot;": '"', "&amp;": "&", "&#13;": "\r" })[entity]!);
+  assert.equal(decode(original!), source);
+});
+
+test("keeps code delimiters, raw math, and legacy quotes in their own syntax", async () => {
+  const result = await renderRichFixture([
+    "<box>",
+    "  ```html",
+    "      ```",
+    "  </box><AppBlock><script>inertExample()</script></AppBlock>",
+    "  ```",
+    "",
+    "  Archived **quoted text** and <Link title='Still visible'/>.",
+    "  <math>\\frac{1}{2} < x</math>",
+    "</box> Trailing paragraph.",
+    "",
+    "<card><AppBlock>Unclosed application</card>",
+    "",
+    "Readable after the malformed component.",
+  ].join("\n"));
+  const visible = result.html.slice(result.html.indexOf('<div class="rich-box"'), result.html.lastIndexOf('<details class="rich-source">'));
+  assert.match(visible, /class="rich-quote">Archived <strong>quoted text<\/strong><\/span> and/);
+  assert.match(visible, /Trailing paragraph\./);
+  assert.match(visible, /Readable after the malformed component/);
+  assert.doesNotMatch(visible, /<section class="rich-widget"|<script>|[]/);
+  assert.equal(result.requests[0]?.source, "\\frac{1}{2} < x");
+  assert.match(result.search.code, /inertExample/);
+  assert.match(result.search.body, /Archived quoted text.*Still visible/);
+});
+
+
+test("supports Markdown blocks inside a text component", async () => {
+  const result = await renderRichFixture([
+    "<box>",
+    "  **Overview**",
+    "  <text size='sm'>### Detailed notes",
+    "",
+    "    A paragraph after the heading.",
+    "",
+    "    ```js",
+    "    const snippet = 3;",
+    "    ```",
+    "  </text>",
+    "  <divider/>",
+    "  <text>Inline note</text>",
+    "</box>",
+  ].join("\n"));
+  assert.match(result.html, /<div class="rich-text"[^>]*><h3[^>]*>Detailed notes<\/h3>/);
+  assert.match(result.html, /<span class="rich-text">Inline note<\/span>/);
+  assert.match(result.search.headings, /Detailed notes/);
+  assert.match(result.search.body, /A paragraph after the heading/);
+  assert.match(result.search.code, /const snippet = 3/);
 });

@@ -14,7 +14,7 @@ export type WidgetNode =
   | { kind: "statement" | "value"; code: string }
   | { kind: "if"; code: string; children: WidgetNode[]; fallback: WidgetNode[] }
   | { kind: "each"; code: string; name: string; index?: string; children: WidgetNode[] }
-  | { kind: "tag"; name: string; attributes: Record<string, Attribute>; children: WidgetNode[]; raw?: string };
+  | { kind: "tag"; name: string; attributes: Record<string, Attribute>; children: WidgetNode[]; raw?: string; blockText?: boolean };
 
 export interface WidgetProgram {
   nodes: WidgetNode[];
@@ -43,7 +43,7 @@ function isDynamic(node: RootContent, scope: Map<string, unknown>): boolean {
         return false;
       } catch { return true; }
     case "chatTag": {
-      if (node.incomplete) return false;
+      if (node.incomplete || node.name === "legacyQuote") return false;
       if (controlTags.has(node.name) || ["AppBlock", "script"].includes(node.name)) return true;
       for (const [key, value] of Object.entries(node.attributes)) {
         if (typeof value !== "object") continue;
@@ -71,27 +71,32 @@ function isDynamic(node: RootContent, scope: Map<string, unknown>): boolean {
   }
 }
 
+function incomplete(node: RootContent): boolean {
+  if ((node.type === "chatTag" || node.type === "chatControl") && node.incomplete) return true;
+  if (node.type === "chatControl" && node.fallback.some(incomplete)) return true;
+  return "children" in node && node.children.some(incomplete);
+}
+
 export function planWidgets(nodes: RootContent[]) {
   const widgets = new Map<ChatTag, WidgetPlan>();
   const consumed = new Set<ChatExpression>();
   function scan(children: RootContent[]) {
     let definitions: ChatExpression[] = [];
     const scope = new Map<string, unknown>();
-    for (const node of children) {
+    const siblings = children.flatMap((node): RootContent[] => node.type === "paragraph" && node.children.every((child) =>
+      child.type === "chatTag" || child.type === "chatExpression" && child.name === "body" ||
+      child.type === "text" && !child.value.trim()) ? node.children : [node]);
+    for (const node of siblings) {
       if (node.type === "chatExpression" && node.name === "body") {
         definitions.push(node);
         isDynamic(node, scope);
       } else if (node.type === "chatTag") {
-        if (!node.incomplete && (definitions.some((item) => isDynamic(item, new Map(scope))) ||
+        if (!incomplete(node) && (definitions.some((item) => isDynamic(item, new Map(scope))) ||
             isDynamic(node, new Map(scope)))) {
           widgets.set(node, { node, definitions });
           definitions.forEach((definition) => consumed.add(definition));
         }
         definitions = [];
-      } else if (node.type === "paragraph" && node.children.every((child) =>
-        child.type === "chatTag" || child.type === "chatExpression" && child.name === "body" ||
-        child.type === "text" && !child.value.trim())) {
-        scan(node.children);
       } else {
         if ("children" in node && node.type !== "chatControl") scan(node.children);
         if (node.type !== "text" || node.value.trim()) {
@@ -110,6 +115,11 @@ const markdownElements = {
   listItem: "li", table: "table", tableRow: "tr", tableCell: "td", link: "a",
 } as const;
 
+function hasTemplate(node: RootContent): boolean {
+  return node.type === "chatTag" || node.type === "chatExpression" || node.type === "chatControl" ||
+    "children" in node && node.children.some(hasTemplate);
+}
+
 export async function widgetProgram(
   plan: WidgetPlan, fragment: (node: RootContent) => Promise<string>,
 ): Promise<WidgetProgram> {
@@ -127,13 +137,19 @@ export async function widgetProgram(
         case "chatExpression":
           result.push({ kind: node.name === "body" ? "statement" : "value", code: node.value });
           break;
-        case "chatTag":
+        case "chatTag": {
           if (node.incomplete) break;
-          if (["Cite", "FileCite", "CodeBlock"].includes(node.name)) result.push(await staticNode(node));
-          else result.push({ kind: "tag", name: node.name, attributes: node.attributes, raw: node.raw,
-            children: await visit(node.children, layoutInlineChildren(node.name) || svgTags.has(node.name) ||
-              controlTags.has(node.name) && node.name !== "form" || ["Link", "Entity", "math"].includes(node.name)) });
+          if (["Cite", "FileCite", "CodeBlock", "legacyQuote"].includes(node.name)) {
+            result.push(await staticNode(node));
+            break;
+          }
+          const blockText = node.name === "text" && node.block;
+          const phrasing = !blockText && (layoutInlineChildren(node.name) || svgTags.has(node.name) ||
+            controlTags.has(node.name) && node.name !== "form" || ["Link", "Entity", "math"].includes(node.name));
+          result.push({ kind: "tag", name: node.name, attributes: node.attributes, raw: node.raw,
+            blockText: blockText || undefined, children: await visit(node.children, phrasing) });
           break;
+        }
         case "chatControl": {
           if (node.incomplete) break;
           if (node.name === "if") {
@@ -149,7 +165,7 @@ export async function widgetProgram(
         default:
           if ("children" in node && (node.type === "paragraph" && inline)) {
             result.push(...await visit(node.children));
-          } else if ("children" in node && isDynamic(node, new Map())) {
+          } else if ("children" in node && hasTemplate(node)) {
             const name = node.type === "heading" ? `h${node.depth}` : node.type === "list" ? node.ordered ? "ol" : "ul" :
               markdownElements[node.type as keyof typeof markdownElements];
             if (!name) result.push(...await visit(node.children));
@@ -179,7 +195,7 @@ export function widgetSource(program: WidgetNode[]) {
         case "tag": {
           const attrs = Object.entries(node.attributes).map(([key, val]) =>
             `[${JSON.stringify(key)}]:${typeof val === "object" ? bracket(val.expression) : JSON.stringify(val)}`);
-          return `${target}.tag(${JSON.stringify(node.name)},{${attrs.join(",")}},(${target})=>{\n${emit(node.children, target)}},${JSON.stringify(node.raw)});\n`;
+          return `${target}.tag(${JSON.stringify(node.name)},{${attrs.join(",")}},(${target})=>{\n${emit(node.children, target)}},${JSON.stringify(node.raw)},${Boolean(node.blockText)});\n`;
         }
         case "if":
           return `if ${bracket(node.code)} {\n${emit(node.children, target)}} else {\n${emit(node.fallback, target)}}\n`;

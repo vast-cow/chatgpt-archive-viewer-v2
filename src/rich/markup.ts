@@ -5,10 +5,9 @@ import { layoutTags } from "./layout.ts";
 export type Attribute = string | true | { expression: string };
 export type Attributes = Record<string, Attribute>;
 const inlineTags = new Set(["Cite", "FileCite", "Link", "Entity", "FollowUp"]);
-export const rawTags = new Set(["CodeBlock", "AppBlock", "script", "style"]);
+export const rawTags = new Set(["CodeBlock", "AppBlock", "script", "style", "math"]);
 export const mediaTags = new Set(["AsyncImage", "AsyncImageGroup", "MapWidgetV2"]);
 const tags = new Set([...inlineTags, ...rawTags, ...layoutTags, ...mediaTags, ...bindingTags, "WritingBlock", "math", "Chart"]);
-export const richCandidate = /[<]|\{@body\b/;
 
 function quotedEnd(source: string, start: number, nesting = 0): number {
   const quote = source[start];
@@ -113,3 +112,4 @@ export const voidTags = new Set(["Cite", "FileCite", "FollowUp", "divider", "spa
 export const closingTag = /<\/([a-zA-Z][\w:-]*)\s*>/y;
 export const legacyMarker = /([\w]+)(?:([^]*))?/y;
 export const directiveName = /(?:@body|#each|#if|:else|\/if|\/each)(?=\s|})/y;
+export const legacyQuote = /([^]+)/y;
