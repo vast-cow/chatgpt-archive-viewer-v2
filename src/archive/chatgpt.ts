@@ -1,9 +1,11 @@
 import { uniqueAttachments } from "./attachments.ts";
 import type { Attachments } from "./attachments.ts";
-import type { Attachment, Conversation, Message, Reference } from "./types.ts";
+import type { Attachment, Conversation, Message } from "./types.ts";
+import { restoreReferences } from "../rich/references.ts";
+import type { SourceRef } from "../rich/references.ts";
 import { dateString, pathSegment, requireId } from "./types.ts";
 
-interface Part {
+export interface Part {
   content_type?: string;
   asset_pointer?: string;
   audio_asset_pointer?: Part;
@@ -11,24 +13,6 @@ interface Part {
   video_container_asset_pointer?: Part;
   text?: string;
   name?: string;
-}
-
-interface SourceRef {
-  type?: string;
-  url?: string;
-  title?: string;
-  name?: string;
-  id?: string;
-  library_file_id?: string;
-  alt?: string;
-  refs?: (string | { turn_index?: number; ref_type?: string; ref_index?: number })[];
-  items?: SourceRef[];
-  fallback_items?: SourceRef[];
-  sources?: SourceRef[];
-  start_idx?: number;
-  end_idx?: number;
-  matched_text?: string;
-  asset_pointer_links?: Part[];
 }
 
 interface RawMessage {
@@ -43,6 +27,7 @@ interface RawMessage {
     model_slug?: string;
     content_references?: SourceRef[];
     citations?: SourceRef[];
+    search_result_groups?: { entries?: SourceRef[] }[];
     attachments?: { id?: string; name?: string; library_file_id?: string }[];
   };
 }
@@ -59,77 +44,6 @@ interface RawConversation {
   default_model_slug?: string;
   is_archived?: boolean;
   is_starred?: boolean;
-}
-
-const token = /([\w]+)([^]*)/g;
-const referenceKey = (value: NonNullable<SourceRef["refs"]>[number]) => typeof value === "string" ? value :
-  value?.turn_index !== undefined && value.ref_type && value.ref_index !== undefined
-    ? `turn${value.turn_index}${value.ref_type}${value.ref_index}` : undefined;
-
-function webReference(source: SourceRef): Reference | undefined {
-  const fromAlt = source.alt?.match(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/);
-  const url = source.url ?? fromAlt?.[2];
-  if (!url || !/^https?:\/\//i.test(url)) return;
-  try {
-    const parsed = new URL(url);
-    if (parsed.username || parsed.password) return;
-    return { label: source.title || fromAlt?.[1] || parsed.hostname, url: parsed.href };
-  } catch {
-    return;
-  }
-}
-
-function citations(text: string, sources: SourceRef[], anchor: string) {
-  const inline = new Map<string, Reference[]>();
-  const references: Reference[] = [];
-  const index = new Map<string, number>();
-  function add(reference: Reference) {
-    const key = reference.url ?? reference.label;
-    let number = index.get(key);
-    if (!number) {
-      references.push(reference);
-      number = references.length;
-      index.set(key, number);
-    }
-    return number;
-  }
-  const unkeyed: Reference[][] = [];
-  for (const source of sources) {
-    if (source.type === "hidden") continue;
-    const items = [source, ...(source.items ?? []), ...(source.fallback_items ?? [])];
-    const linked = items.flatMap((item) => {
-      const ref = webReference(item);
-      if (!ref) return [];
-      for (const key of (item.refs ?? []).map(referenceKey)) if (key) inline.set(key, [ref]);
-      return [ref];
-    });
-    const marker = source.matched_text ??
-      (typeof source.start_idx === "number" ? text.slice(source.start_idx, source.end_idx) : undefined);
-    if (marker && [...marker.matchAll(token)].length) inline.set(marker, linked);
-    else if (linked.length && ["webpage", "webpage_extended", "grouped_webpages",
-      "grouped_webpages_model_predicted_fallback"].includes(source.type ?? "")) unkeyed.push(linked);
-  }
-  const markers = [...text.matchAll(token)].filter(([, kind]) => kind === "cite");
-  let next = 0;
-  const markdown = text.replace(token, (literal, kind: string, payload: string) => {
-    const ids = payload.split("").filter(Boolean);
-    const ordered = kind === "cite" && unkeyed.length === markers.length ? unkeyed[next] : undefined;
-    if (kind === "cite") next++;
-    const links = inline.get(literal) ?? ids.flatMap((id) => inline.get(id) ?? []);
-    const notes = links.length ? links : ordered ?? [{ label: [kind, ...ids].join(" ") }];
-    return notes.map((ref) => {
-      const number = add(ref);
-      return `[${number}](#${anchor}-reference-${number})`;
-    }).join(" ");
-  });
-  for (const source of sources) {
-    if (source.type === "hidden") continue;
-    for (const item of [source, ...(source.items ?? []), ...(source.fallback_items ?? []), ...(source.sources ?? [])]) {
-      const ref = webReference(item);
-      if (ref) add(ref);
-    }
-  }
-  return { markdown, references };
 }
 
 function restoreMessage(id: string, raw: RawMessage, conversation: RawConversation, files: Attachments): Message | undefined {
@@ -163,8 +77,11 @@ function restoreMessage(id: string, raw: RawMessage, conversation: RawConversati
   const thread = conversation.conversation_id ?? conversation.id!;
   attachments.push(...files.forMessage(thread, raw.id ?? id));
   if (!parts.some((part) => part.trim()) && !attachments.length) return;
+  const markdown = parts.join("\n\n");
   return {
-    id: pathSegment(id), role, ...citations(parts.join("\n\n"), references, `message-${pathSegment(id)}`),
+    id: pathSegment(id), role, markdown,
+    references: role === "assistant" ? restoreReferences(markdown, references,
+      (meta?.search_result_groups ?? []).flatMap((group) => group.entries ?? [])) : undefined,
     date: dateString(raw.create_time),
     model: role === "assistant" ? meta?.model_slug ?? conversation.default_model_slug : undefined,
     attachments: uniqueAttachments(attachments),

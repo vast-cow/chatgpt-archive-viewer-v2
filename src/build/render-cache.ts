@@ -36,7 +36,8 @@ async function atomicWrite(path: string, contents: string, work: string) {
 }
 
 export async function openRenderCache(root: string, directory: string, base: URL, refresh: boolean, work: string) {
-  const sources = await Promise.all(implementation.map(async (file) => digest(await readFile(join(root, file)))));
+  const rich = (await readdir(join(root, "src/rich"))).filter((name) => name.endsWith(".ts")).sort();
+  const sources = await Promise.all([...implementation, ...rich.map((name) => `src/rich/${name}`)].map(async (file) => digest(await readFile(join(root, file)))));
   const versions = await Promise.all(libraries.map(async (name) =>
     JSON.parse(await readFile(join(root, "node_modules", name, "package.json"), "utf8")).version));
   const signature = digest(JSON.stringify([format, base.pathname, sources, versions, process.version]));

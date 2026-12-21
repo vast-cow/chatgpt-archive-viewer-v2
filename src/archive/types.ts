@@ -9,6 +9,8 @@ export interface Attachment {
 export interface Reference {
   label: string;
   url?: string;
+  keys?: string[];
+  attachment?: string;
 }
 
 export interface CodeExcerpt {

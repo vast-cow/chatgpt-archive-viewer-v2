@@ -3,10 +3,12 @@ import { archiveUrl } from "../archive/route.ts";
 import { pathSegment } from "../archive/types.ts";
 import type { CodeExcerpt, Conversation, Message, PullRequest } from "../archive/types.ts";
 import { english } from "../client/labels.ts";
-import { parseMarkdown, renderMarkdown, titleText } from "../markdown/markdown.ts";
+import { markdownCodeRanges, parseMarkdown, renderMarkdown, titleText } from "../markdown/markdown.ts";
+import type { MarkdownFragments } from "../markdown/markdown.ts";
 import { mathInsertions, mathMarker } from "../markdown/math-fragments.ts";
 import type { MathInsertion, MathRequest } from "../markdown/math-fragments.ts";
 import type { Renderers } from "../markdown/renderers.ts";
+import { renderRich } from "../rich/render.ts";
 import type { SearchDocument } from "../search/types.ts";
 import { escapeHtml as h } from "../templates/html.ts";
 import { date, label, publicPath, sourceName } from "../templates/shared.ts";
@@ -31,10 +33,12 @@ function preview(value: string) {
   return chars.length > 160 ? chars.slice(0, 159).join("") + "…" : text;
 }
 
-function references(message: Message, id: string) {
+function references(message: Message, id: string, attachment: (url: string) => { href: string } | undefined) {
   if (!message.references?.length) return "";
-  const items = message.references.map(({ label: text, url }, index) =>
-    `<li id="${id}-reference-${index + 1}">${url ? `<a href="${h(url)}" rel="noreferrer">${h(text)}</a>` : h(text)}</li>`).join("");
+  const items = message.references.map(({ label: text, url, attachment: asset }, index) => {
+    const href = (asset && attachment(asset)?.href) || url;
+    return `<li id="${id}-reference-${index + 1}">${href ? `<a href="${h(href)}" rel="noreferrer">${h(text)}</a>` : h(text)}</li>`;
+  }).join("");
   return `<details class="references"><summary>${label("references")}</summary><ol>${items}</ol></details>`;
 }
 
@@ -107,19 +111,26 @@ export async function renderConversation(
       const file = local ?? byArchivePath.get(name) ?? byArchivePath.get(name + ".dat") ?? byName.get(name);
       return file?.file ? { href: publicPath(base, "/attachments/" + file.file), image: Boolean(file.image), name: file.name } : undefined;
     };
-    async function markdown(source: string, scope: string) {
-      if (!source) return { html: "", text: "" };
-      const parsed = parseMarkdown({ id: scope, filename: permalink(id), body: source }, warn);
-      const html = await renderMarkdown(parsed, renderers, warn, deferMath, localAttachment, permalink);
-      if (inSearch) {
-        body.push(parsed.search.body);
-        headings.push(parsed.search.headings);
-        code.push(parsed.search.code);
-      }
-      return { html, text: parsed.search.body };
+    async function markdown(source: string, scope: string, fragments?: MarkdownFragments) {
+      if (!source.trim()) return { html: "", text: source, headings: "", code: "" };
+      const parsed = parseMarkdown({ id: scope, filename: permalink(id), body: source }, warn, fragments);
+      const html = await renderMarkdown(parsed, renderers, warn, deferMath, localAttachment, permalink, fragments);
+      return { html, text: parsed.search.body, headings: parsed.search.headings, code: parsed.search.code };
     }
 
-    const content = await markdown(message.markdown, id);
+    const content = conversation.source === "chatgpt" && message.role === "assistant"
+      ? await renderRich(message.markdown, {
+        scope: id, markdown, protectedRanges: markdownCodeRanges, references: message.references ?? [], permalink,
+        attachment: localAttachment,
+        code: async (source, language) => `<div class="code-block"><button type="button" class="js-only copy-code" data-i18n="copyCode">${english.copyCode}</button>${
+          await renderers.code(source, language).catch(() => `<pre><code>${h(source)}</code></pre>`)
+        }</div>`,
+      }) : await markdown(message.markdown, id);
+    if (inSearch) {
+      body.push(content.text);
+      headings.push(content.headings);
+      code.push(content.code);
+    }
     if (message.role === "user") {
       const text = preview(content.text);
       firstQuestions.push({ id: message.id, text, hidden: !inSearch });
@@ -139,13 +150,19 @@ export async function renderConversation(
     const pulls: string[] = [];
     for (const [index, pr] of (message.pulls ?? []).entries()) {
       const description = await markdown(pr.description, `${id}-pr-${index + 1}`);
-      if (inSearch && pr.title) headings.push(pr.title);
+      if (inSearch) {
+        body.push(description.text);
+        headings.push(description.headings, pr.title);
+        code.push(description.code);
+      }
       const diff = pr.diff ? await renderCode(pr.diff) : `<p class="muted">${label("diffUnavailable")}</p>`;
       if (inSearch && pr.diff) code.push(pr.diff.text);
       pulls.push(pullRequest(pr, description.html, diff));
     }
     const messageDate = date(message.date, true);
     const copy = `<template class="message-source">${h(message.markdown)}</template>`;
+    const original = "rich" in content && content.rich
+      ? `<details class="rich-source"><summary>${label("richSource")}</summary><pre><code>${h(message.markdown)}</code></pre></details>` : "";
     fragments.push(`<article class="message message-${message.role}" id="${id}" data-message="${h(message.id)}"
       data-parent="${h(message.parent ?? "")}"${inSearch ? "" : " hidden"}>
       <header class="message-header">
@@ -156,7 +173,7 @@ export async function renderConversation(
         <div class="message-actions"><a href="${h(permalink(id))}" data-i18n="permalink">${english.permalink}</a>
           ${message.markdown ? `<button type="button" class="js-only copy-message" data-i18n="copyMessage">${english.copyMessage}</button>` : ""}</div>
       </header>
-      <div class="prose">${content.html}${attachmentItems(attachments, base)}${excerpts.join("")}${pulls.join("")}${references(message, id)}</div>${copy}
+      <div class="prose">${content.html}${attachmentItems(attachments, base)}${excerpts.join("")}${pulls.join("")}${references(message, id, localAttachment)}${original}</div>${copy}
     </article>`);
   }
   const options = conversation.alternatives.map((id, index) => {

@@ -22,6 +22,12 @@ export interface MarkdownSource {
   body: string;
 }
 
+export type MarkdownFragments = ReadonlyMap<string, { html: string; text: string; block: boolean }>;
+const fragmentPattern = /archiverichplaceholderx*\d+end/g;
+function project(value: string, fragments?: MarkdownFragments) {
+  return fragments ? value.replace(fragmentPattern, (slot) => fragments.get(slot)?.text ?? slot) : value;
+}
+
 export interface ParsedMarkdown {
   source: MarkdownSource;
   tree: Root;
@@ -33,6 +39,16 @@ export function* walk(node: Nodes): Generator<Nodes> {
   if ("children" in node) {
     for (const child of node.children) yield* walk(child);
   }
+}
+
+export function markdownCodeRanges(source: string) {
+  return Array.from(walk(parser.parse(source))).flatMap((node) => {
+    const start = node.position?.start.offset;
+    const end = node.position?.end.offset;
+    return start !== undefined && end !== undefined &&
+      (node.type === "code" || node.type === "inlineCode" || node.type === "blogMath")
+      ? [{ start, end }] : [];
+  });
 }
 
 export function titleText(source: string) {
@@ -76,7 +92,7 @@ function reportFence(filename: string, node: Extract<Nodes, { type: "code" }>, l
   if (!closed) warn(`${filename}:${start.line}: unclosed code fence`);
 }
 
-export function parseMarkdown(source: MarkdownSource, warn = console.warn): ParsedMarkdown {
+export function parseMarkdown(source: MarkdownSource, warn = console.warn, fragments?: MarkdownFragments): ParsedMarkdown {
   const tree = parser.parse(source.body);
   normalizeTree(tree);
   const lines = source.body.split(/\r\n?|\n/);
@@ -86,8 +102,8 @@ export function parseMarkdown(source: MarkdownSource, warn = console.warn): Pars
 
   for (const node of walk(tree)) {
     if (node.type === "heading") {
-      const label = plainText(node, true).trim();
-      const searchLabel = plainText(node).trim();
+      const label = project(plainText(node, true), fragments).trim();
+      const searchLabel = project(plainText(node), fragments).trim();
       if (searchLabel) headingSearch.push(searchLabel);
       const slug = label.toLowerCase().replace(/[^\p{L}\p{M}\p{N}\s_-]/gu, "")
         .trim().replace(/\s+/g, "-") || "section";
@@ -102,7 +118,7 @@ export function parseMarkdown(source: MarkdownSource, warn = console.warn): Pars
     }
   }
 
-  return { source, tree, search: { headings: headingSearch.join("\n"), body: plainText(tree), code: code.join("\n") } };
+  return { source, tree, search: { headings: headingSearch.join("\n"), body: project(plainText(tree), fragments), code: code.join("\n") } };
 }
 
 const archiveLink = /^(?:sandbox:\/|(?:sediment|file-service):\/\/)/i;
@@ -210,7 +226,7 @@ const wrap = (className: string, html: string) => `<div class="${className}">${h
 export async function renderMarkdown(
   markdown: ParsedMarkdown, renderers: Renderers, warn: (message: string) => void,
   deferMath: (request: Omit<MathRequest, "warningIndex">) => string, attachment?: LocalAttachment,
-  permalink?: (anchor: string) => string,
+  permalink?: (anchor: string) => string, fragments?: MarkdownFragments,
 ): Promise<string> {
   const { source: { id, filename }, tree } = markdown;
   const rendered = new Map<Nodes, string>();
@@ -254,6 +270,23 @@ export async function renderMarkdown(
       // Pass the reference number to prepareHtml for the default label and client translation.
       footnoteBackLabel: (index, reference) => String(index + 1) + (reference > 1 ? `-${reference}` : ""),
       handlers: {
+        ...(fragments && {
+          text: ((_state, node) => {
+            const text: string = node.type === "text" ? node.value : "";
+            if (!Array.from(text.matchAll(fragmentPattern)).some(([slot]) => fragments.has(slot))) {
+              return { type: "text", value: text };
+            }
+            const value = escapeHtml(text).replace(fragmentPattern, (slot) => fragments.get(slot)?.html ?? slot);
+            return { type: "raw", value };
+          }) satisfies Handler,
+          paragraph: ((state, node) => {
+            if (node.type === "paragraph" && node.children.length === 1 && node.children[0].type === "text") {
+              const fragment = fragments.get(node.children[0].value);
+              if (fragment?.block) return { type: "raw", value: fragment.html };
+            }
+            return { type: "element", tagName: "p", properties: {}, children: state.all(node) };
+          }) satisfies Handler,
+        }),
         code: generated,
         blogMath: generated,
         html: (_state, node) => ({ type: "text", value: node.value }),

@@ -325,3 +325,26 @@ dialog::backdrop { background: var(--backdrop); }
   #archive-sidebar:not(.sidebar-closed) { max-height: 63dvh; overflow: auto; }
   #archive-sidebar:not(.detail-sidebar):not(.sidebar-closed) + main .archive-empty { display: none; }
 }
+
+.rich-citation,
+.rich-followup,
+.rich-unavailable {
+  display: inline-block;
+  padding: 0 .45em;
+  border: 1px solid var(--line);
+  border-radius: 1em;
+  font-size: .83em;
+  overflow-wrap: anywhere;
+}
+
+.rich-writing {
+  border: 1px solid var(--line);
+  border-radius: .75rem;
+  padding: 1rem;
+  margin-block: 1rem;
+  min-width: 0;
+}
+
+.rich-writing > header { font-weight: 600; }
+.rich-writing > :last-child { margin-bottom: 0; }
+.rich-source pre { white-space: pre-wrap; overflow-wrap: anywhere; }
