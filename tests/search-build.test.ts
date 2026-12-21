@@ -274,8 +274,8 @@ test("a gzip failure preserves the published archive", async (t) => {
   const fixture = await interruptionFixture(t);
   const helper = join(fixture.directory, "src/build/json.ts");
   const source = await readFile(helper, "utf8");
-  assert.ok(source.includes("level: 6"));
-  await writeFile(helper, source.replace("level: 6", 'level: json.includes("chatgpt/second") ? 10 : 6'));
+  assert.ok(source.includes("level: 9"));
+  await writeFile(helper, source.replace("level: 9", 'level: json.includes("chatgpt/second") ? 10 : 9'));
   await fixture.writeChat("second", "Unpublished text");
   const failed = fixture.build();
   assert.equal(failed.status, 1, failed.stdout + failed.stderr);

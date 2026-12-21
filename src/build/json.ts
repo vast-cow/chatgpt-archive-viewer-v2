@@ -8,7 +8,7 @@ export interface CompressedJson {
 
 export function compressJson(json: string): CompressedJson {
   const bytes = Buffer.from(json);
-  return { gzip: gzipSync(bytes, { level: 6 }), jsonBytes: bytes.length };
+  return { gzip: gzipSync(bytes, { level: 9 }), jsonBytes: bytes.length };
 }
 
 export type WriteJson = (path: string, contents: string | CompressedJson) => Promise<void>;

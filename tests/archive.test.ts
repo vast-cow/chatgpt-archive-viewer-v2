@@ -346,7 +346,7 @@ test("the fixture conversations build with stable sources, static math and equiv
       const gzip = await readFile(join(output, "search", shard.file));
       const json = gunzipSync(gzip).toString("utf8");
       assert.equal(shard.size, gzip.length);
-      assert.deepEqual(gzip, gzipSync(json, { level: 6 }));
+      assert.deepEqual(gzip, gzipSync(json, { level: 9 }));
       const hash = createHash("sha256").update(json).digest("hex").slice(0, 16);
       assert.equal(shard.file, `${kind}-${hash}.json.gz`);
       assert.ok(shard.size <= 64 * 1024);
