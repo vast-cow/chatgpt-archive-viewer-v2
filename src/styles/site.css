@@ -348,3 +348,56 @@ dialog::backdrop { background: var(--backdrop); }
 .rich-writing > header { font-weight: 600; }
 .rich-writing > :last-child { margin-bottom: 0; }
 .rich-source pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+
+.prose {
+  --rich-success: light-dark(#08724e, #78d8ad);
+  --rich-warning: light-dark(#8a5300, #ffcb76);
+  --rich-danger: light-dark(#ac283b, #ff9da5);
+}
+
+.rich-box, .rich-card, .rich-col, .rich-row {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.rich-row { flex-direction: row; flex-wrap: wrap; }
+.rich-card {
+  padding: .9rem;
+  gap: .5rem;
+  border: 1px solid var(--line);
+  border-radius: .75rem;
+  background: var(--surface);
+}
+
+.prose > :is(.rich-box, .rich-card, .rich-grid) { margin-block: 1rem; }
+.rich-grid {
+  --rich-columns: 2;
+  display: grid;
+  grid-template-columns: repeat(var(--rich-columns), minmax(0, 1fr));
+  gap: .5rem;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.rich-grid-item { min-width: 0; max-width: 100%; }
+.rich-box > :is(p, .rich-caption, .rich-divider),
+.rich-card > :is(p, .rich-caption, .rich-divider),
+.rich-row > :is(p, .rich-caption, .rich-divider),
+.rich-col > :is(p, .rich-caption, .rich-divider) { margin-block: 0; }
+
+.rich-title { display: block; font-weight: 650; }
+.rich-caption { color: var(--muted); font-size: .85em; }
+.rich-label { font-weight: 550; }
+.rich-icon { display: inline-block; font-weight: 650; line-height: 1; }
+.rich-badge { border: 1px solid var(--line); border-radius: 1em; padding-inline: .45em; }
+.rich-divider { width: 100%; border: 0; border-top: 1px solid var(--line); }
+.rich-table { width: 100%; }
+.rich-table-cell > :first-child { margin-top: 0; }
+.rich-table-cell > :last-child { margin-bottom: 0; }
+
+@media (max-width: 36rem) {
+  .rich-grid { grid-template-columns: minmax(0, 1fr) !important; }
+  .rich-grid-item { grid-column: auto !important; }
+}

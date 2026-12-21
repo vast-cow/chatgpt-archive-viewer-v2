@@ -3,7 +3,9 @@ import type { Reference } from "../archive/types.ts";
 import { escapeHtml as h } from "../templates/html.ts";
 import { label } from "../templates/shared.ts";
 import type { Attributes, RichNode, RichTag, LegacyToken } from "./parser.ts";
-import { literal, parseRich, richCandidate } from "./parser.ts";
+import { parseRich, richCandidate } from "./parser.ts";
+import { literal } from "./values.ts";
+import { layoutBlock, layoutElement, layoutIcon, layoutInlineChildren, layoutStyle, layoutTags } from "./layout.ts";
 import { webUrl } from "./references.ts";
 
 export interface RenderedRich {
@@ -94,7 +96,7 @@ function citations(node: RichTag | LegacyToken, ctx: RichContext) {
 }
 
 const isBlock = (node: Exclude<RichNode, { type: "text" }>) =>
-  node.type === "tag" && (node.name === "CodeBlock" || node.name === "WritingBlock");
+  node.type === "tag" && (node.name === "CodeBlock" || node.name === "WritingBlock" || layoutBlock(node.name));
 
 export async function renderRich(source: string, ctx: RichContext): Promise<RenderedRich> {
   if (!richCandidate.test(source)) return ctx.markdown(source, ctx.scope);
@@ -104,7 +106,7 @@ export async function renderRich(source: string, ctx: RichContext): Promise<Rend
   while (source.includes(prefix)) prefix += "x";
   let serial = 0;
 
-  async function renderNodes(children: RichNode[], scope: string, inline = false): Promise<RenderedRich> {
+  async function renderNodes(children: RichNode[], scope: string, inline = false, parent?: string): Promise<RenderedRich> {
     let markdown = "";
     const slots = new Map<string, RenderedRich & { block: boolean }>();
     const extraHeadings: string[] = [];
@@ -115,7 +117,7 @@ export async function renderRich(source: string, ctx: RichContext): Promise<Rend
         continue;
       }
       const slot = `${prefix}${++serial}end`;
-      const rendered = await renderNode(node, `${scope}-rich-${serial}`);
+      const rendered = await renderNode(node, `${scope}-rich-${serial}`, parent);
       const block = isBlock(node);
       slots.set(slot, { ...rendered, block });
       const atLineStart = /(?:^|\n)[ \t]*(?:>[ \t]*)*$/.test(markdown);
@@ -135,7 +137,7 @@ export async function renderRich(source: string, ctx: RichContext): Promise<Rend
     };
   }
 
-  async function renderNode(node: RichTag | LegacyToken, scope: string): Promise<RenderedRich> {
+  async function renderNode(node: RichTag | LegacyToken, scope: string, parent?: string): Promise<RenderedRich> {
     if (node.type === "token") {
       if (["cite", "filecite"].includes(node.name)) return { ...empty, html: citations(node, ctx) };
       const text = legacyLabel(node);
@@ -149,6 +151,27 @@ export async function renderRich(source: string, ctx: RichContext): Promise<Rend
       const source = node.children.map((child) => child.type === "text" ? child.value : child.source)
         .join("").replace(/^\r?\n|\r?\n[ \t]*$/g, "");
       return { ...empty, code: source, html: await ctx.code(source, attribute(a, "language")) };
+    }
+    if (layoutTags.has(node.name)) {
+      const name = node.name;
+      const attributes = Object.fromEntries(Object.entries(a).map(([key, value]) => [key, literal(value)]));
+      const { element, wrap } = layoutElement(name, attributes, parent);
+      const style = layoutStyle(name, attributes);
+      const attrs = ` class="rich-${name}"${style ? ` style="${h(style)}"` : ""}`;
+      if (name === "divider") return { ...empty, html: `<hr${attrs}>` };
+      if (name === "spacer") return { ...empty, html: `<div${attrs} aria-hidden="true"></div>` };
+      if (name === "icon") return { ...empty, html: `<span${attrs} aria-hidden="true">${layoutIcon(attributes.name)}</span>` };
+      const nested = await renderNodes(node.children, scope, layoutInlineChildren(name), name);
+      const text = nested.text.trim() || display(attributes.value ?? attributes.text ?? attributes.label);
+      const content = nested.html || h(text);
+      let html = `<${element}${attrs}>${element === "table" ? `<tbody>${content}</tbody>` : content}</${element}>`;
+      if (wrap === "row") html = `<tr>${html}</tr>`;
+      if (wrap === "row" || wrap === "table") html = `<table><tbody>${html}</tbody></table>`;
+      if (element === "table" || wrap === "row" || wrap === "table") {
+        html = `<div class="table-scroll" tabindex="0">${html}</div>`;
+      }
+      if (wrap === "list") html = `<ul>${html}</ul>`;
+      return { ...nested, text, html, headings: name === "title" ? [text, nested.headings].filter(Boolean).join("\n") : nested.headings };
     }
     const content = await renderNodes(node.children, scope, node.name !== "WritingBlock");
     if (node.name === "WritingBlock") {

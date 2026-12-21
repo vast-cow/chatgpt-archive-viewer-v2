@@ -1,3 +1,5 @@
+import { layoutTags } from "./layout.ts";
+
 export type Attribute = string | true | { expression: string };
 export type Attributes = Record<string, Attribute>;
 export type RichNode = { type: "text"; value: string } | RichTag | LegacyToken;
@@ -20,7 +22,7 @@ export interface LegacyToken {
 
 const inlineTags = new Set(["Cite", "FileCite", "Link", "Entity", "FollowUp"]);
 const rawTags = new Set(["CodeBlock"]);
-const tags = new Set([...inlineTags, ...rawTags, "WritingBlock"]);
+const tags = new Set([...inlineTags, ...rawTags, ...layoutTags, "WritingBlock"]);
 export const richCandidate = /[<]/;
 
 function quotedEnd(source: string, start: number): number {
@@ -189,7 +191,7 @@ export function parseRich(source: string, protectedRanges: { start: number; end:
         cursor = stop + open.name.length + 3;
         tag.source = source.slice(i, cursor);
       } else tag.incomplete = true;
-    } else if (!open.selfClosing && !["Cite", "FileCite", "FollowUp"].includes(open.name)) {
+    } else if (!open.selfClosing && !["Cite", "FileCite", "FollowUp", "divider", "spacer", "icon"].includes(open.name)) {
       stack.push({ tag, parent: nodes, openingEnd: open.end });
       nodes = tag.children;
     }
@@ -198,13 +200,4 @@ export function parseRich(source: string, protectedRanges: { start: number; end:
   flush(source.length);
   while (stack.length) unwind();
   return nodes;
-}
-
-export function literal(attribute: Attribute | undefined): unknown {
-  if (!attribute || typeof attribute !== "object") return attribute;
-  try { return JSON.parse(attribute.expression); }
-  catch {
-    const quoted = /^'([^'\\]*)'$/.exec(attribute.expression);
-    return quoted?.[1];
-  }
 }

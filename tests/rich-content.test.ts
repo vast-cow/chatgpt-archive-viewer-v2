@@ -69,3 +69,42 @@ test("keeps visible text when a block is incomplete and rejects unsafe link dest
   assert.match(result.html, /title="unkeyed"/);
   assert.doesNotMatch(result.search.body, /internal|unkeyed/);
 });
+
+test("renders standalone and nested layout with safe typed styling and Markdown content", async () => {
+  const result = await renderRichFixture([
+    '<box border={{size:2, color:"info", style:"dashed"}} radius="lg" padding={{x:3,y:1}} gap={2} clip>',
+    '<grid columns={2} gap="sm"><grid-item span={2}>',
+    '<title size="xl">A panel title</title>',
+    '<row justify="between"><badge color="success">Ready</badge><icon inline name="check"/></row>',
+    '<text weight="semibold">**bold** and \\(x^2\\) <Cite ref="unknown"/></text>',
+    '<caption>Caption with <Link title="an embedded link" url="https://example.test/"/></caption>',
+    '</grid-item></grid>',
+    '<divider/><spacer size={2}/>',
+    '<list ordered><list-item>First item</list-item></list>',
+    '<table><table-row><table-cell header>Metric</table-cell><table-cell>Value</table-cell></table-row></table>',
+    '</box>',
+    '<card background="url(https://example.test/hidden)" color="red;display:none"><col><text value="Final label"/></col></card>',
+    '<list-item>Standalone item</list-item>',
+    '<table-cell>Standalone cell</table-cell>',
+    '<box>See `<text>literal text</text>`.</box>',
+  ].join("\n"));
+  assert.match(result.html, /class="rich-box" style="[^"]*gap:8px[^"]*padding-inline:12px[^"]*border:2px dashed var\(--accent\)[^"]*overflow:hidden/);
+  assert.match(result.html, /class="rich-grid" style="[^"]*--rich-columns:2/);
+  assert.match(result.html, /<strong class="rich-title"[^>]*>A panel title<\/strong>/);
+  assert.match(result.html, /<strong>bold<\/strong>/);
+  assert.equal(result.requests[0]?.source, "x^2");
+  assert.match(result.html, /<table class="rich-table"><tbody>\s*<tr class="rich-table-row">\s*<th class="rich-table-cell">/);
+  assert.match(result.html, /<ol class="rich-list">\s*<li class="rich-list-item">/);
+  assert.match(result.html, /<table><tbody><tr><td class="rich-table-cell">/);
+  assert.match(result.html, /<code>&#x3C;text>literal text&#x3C;\/text><\/code>/);
+  assert.doesNotMatch(result.html, /style="[^"]*(?:https:\/\/example.test\/hidden|display:none)/);
+  assert.match(result.search.headings, /A panel title/);
+  assert.match(result.search.body, /Caption with an embedded link/);
+  assert.doesNotMatch(result.search.body, /grid-item|unknown|archiverichplaceholder/);
+});
+
+test("recovers readable content below an unfinished nested layout", async () => {
+  const result = await renderRichFixture('<card><box gap={{unclosed:\n\nRemaining Markdown **inside**.');
+  assert.match(result.html, /Remaining Markdown <strong>inside<\/strong>/);
+  assert.match(result.html, /data-i18n="richSource"/);
+});
