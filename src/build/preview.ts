@@ -89,7 +89,7 @@ async function respond(request: IncomingMessage, response: ServerResponse) {
     return;
   }
   const path = (request.url ?? "/").split("?", 1)[0];
-  let file = fileFor(path);
+  const file = fileFor(path);
   response.setHeader("X-Content-Type-Options", "nosniff");
   response.setHeader("Cache-Control", revalidate);
   if (file?.startsWith("attachments/")) {
@@ -120,9 +120,8 @@ async function respond(request: IncomingMessage, response: ServerResponse) {
     response.setHeader("Cache-Control", cacheControlFor(file));
     if (sendNotModified(request, response, createHash("sha256").update(contents).digest("hex"))) return;
   } else {
-    response.statusCode = 404;
-    file = "404.html";
-    contents = await readFile(join(directory, file));
+    response.writeHead(404).end();
+    return;
   }
   const extension = extname(file);
   const font = extension === ".woff2";

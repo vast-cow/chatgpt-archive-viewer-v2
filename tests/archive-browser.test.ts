@@ -6,7 +6,7 @@ import { extname, join } from "node:path";
 import { test } from "node:test";
 import { search } from "../site.config.ts";
 import { findBrowsers, withBrowser } from "../src/search/browsers.ts";
-import { chatRecord, createBuildFixture } from "./build-fixture.ts";
+import { chatRecord, createBuildFixture, bodyHash, readBody } from "./build-fixture.ts";
 
 async function exerciseArchive(base: string) {
   function check(condition: unknown, description: string) {
@@ -20,9 +20,18 @@ async function exerciseArchive(base: string) {
     }
   }
   const frame = document.querySelector<HTMLIFrameElement>("#conversation")!;
+  const win = frame.contentWindow!;
   const doc = frame.contentDocument!;
+  const url = (id: string, parameters = "") => base + "#?c=" + id + parameters;
+  const branchUrl = url("chatgpt/branch");
+  const go = (id: string, parameters = "") => { win.location.hash = url(id, parameters).slice(base.length); };
+  const header = doc.querySelector(".site-header");
+  const audit = async (): Promise<Record<string, number>> => (await fetch("/audit")).json();
   const get = <T extends HTMLElement>(selector: string) => doc.querySelector<T>(selector)!;
+  await waitFor(() => get("#branch-select"), "Direct access did not render the conversation");
   const branch = get<HTMLSelectElement>("#branch-select");
+  const initial = await audit();
+  check(initial.branch === 1 && initial.mapping === 1 && initial.index === 1, "Direct access fetched extra bodies, mapping buckets, or shells");
   const event = (name: string) => new Event(name, { bubbles: true });
   const visible = () => [...doc.querySelectorAll<HTMLElement>("[data-message]:not([hidden])")]
     .map(({ dataset }) => dataset.message).join(" ");
@@ -33,8 +42,22 @@ async function exerciseArchive(base: string) {
   branch.value = "edited";
   branch.dispatchEvent(event("change"));
   check(visible() === "edited" && !get<HTMLElement>('[data-question="edited"]').hidden, "Edited question failed");
-  frame.contentWindow!.location.hash = "message-assistant";
+  go("chatgpt/branch", "&anchor=message-assistant");
   await waitFor(() => visible() === "user assistant", "Permalink did not reveal the saved path");
+
+  get<HTMLAnchorElement>('a[href$="anchor=message-assistant-reference-1"]').click();
+  check(get<HTMLDetailsElement>(".references").open, "Citation link did not expand its source");
+  get<HTMLAnchorElement>('a[href$="anchor=message-assistant-heading-heading"]').click();
+  check(win.location.hash.endsWith("anchor=message-assistant-heading-heading"), "Heading link did not navigate");
+  get<HTMLAnchorElement>("#message-assistant [data-footnote-ref]").click();
+  check(doc.getElementById(new URLSearchParams(win.location.hash.slice(2)).get("anchor")!), "Footnote target is missing");
+  get<HTMLAnchorElement>("#message-assistant [data-footnote-backref]").click();
+  check(doc.getElementById(new URLSearchParams(win.location.hash.slice(2)).get("anchor")!), "Footnote backlink target is missing");
+  go("chatgpt/branch", "&anchor=message-edited");
+  await waitFor(() => visible() === "edited", "Alternate branch permalink did not reveal its message");
+  go("chatgpt/branch", "&anchor=message-assistant");
+  await waitFor(() => visible() === "user assistant", "Saved branch permalink did not restore its message");
+  check((await audit()).branch === 1, "Same-body anchor navigation re-fetched the body");
 
   const zoom = get<HTMLButtonElement>(".diagram-zoom");
   zoom.click();
@@ -42,7 +65,7 @@ async function exerciseArchive(base: string) {
   check(dialog.open && dialog.querySelector(".diagram-full svg"), "Mermaid zoom did not open");
   dialog.close();
   await waitFor(() => Boolean(doc.querySelector(".diagram-scroll svg")), "Mermaid was not restored after closing");
-  check(Boolean(get("mjx-container[jax=CHTML]")) && Boolean(get(".table-scroll table")) && Boolean(get(".shiki")),
+  check(Boolean(get("mjx-container[jax=CHTML]")) && Boolean(get('link[href$="assets/mathjax.css"]')?.getAttribute("href")) && Boolean(get(".table-scroll table")) && Boolean(get(".shiki")),
     "Math, table, or code rendering missing");
   const image = get<HTMLImageElement>(".message-attachments img");
   image.scrollIntoView();
@@ -75,12 +98,11 @@ async function exerciseArchive(base: string) {
   const codexTab = get<HTMLAnchorElement>('a[data-source="codex"]');
   const more = get<HTMLButtonElement>("#load-more");
   const status = get("#list-status");
-  const audit = async (): Promise<Record<string, number>> => (await fetch("/audit")).json();
-  const urls = () => [...doc.querySelectorAll<HTMLAnchorElement>("#conversation-list a")].map((link) => link.pathname);
-  const includesCodex = () => urls().includes(base + "codex/task.html");
-  check(count() === 0 && frame.contentWindow!.getComputedStyle(sidebar).display === "none",
+  const urls = () => [...doc.querySelectorAll<HTMLAnchorElement>("#conversation-list a")].map((link) => link.pathname + link.hash);
+  const includesCodex = () => urls().some((href) => href.includes("c=codex/task"));
+  check(count() === 0 && win.getComputedStyle(sidebar).display === "none",
     "Mobile sidebar did not start collapsed and empty");
-  check(Object.keys(await audit()).length === 0, "Home or closed mobile sidebar requested list JSON");
+  check(!Object.keys(await audit()).some((key) => /^\d+-\d+$/.test(key)), "Closed mobile sidebar requested list JSON");
   toggle.click();
   await waitFor(() => count() === 50, "Opening the mobile sidebar did not load the first 50 conversations");
   check((await audit())["1-50"] === 1, "Opening the sidebar requested an unexpected first batch");
@@ -98,14 +120,19 @@ async function exerciseArchive(base: string) {
   more.click();
   await waitFor(() => status.dataset.i18n === "listUnavailable", "Failed batch did not offer a retry");
   check(count() === 50 && more.dataset.i18n === "retry" && (await audit())["51-53"] === 1 &&
-    get<HTMLAnchorElement>(".static-list-link").pathname === base + "list/chatgpt-2.html",
-    "Failed batch lost entries, duplicated a request, or linked to the wrong static fallback");
+    win.location.hash.includes("c=chatgpt/branch"),
+    "Failed batch lost entries, duplicated a request, or changed the current conversation");
   more.click();
   await waitFor(() => count() === 53, "Retry did not append the remaining ChatGPT conversations");
   check((await audit())["51-53"] === 2 && new Set(urls()).size === 53 && more.hidden,
     "Retry duplicated entries or left more available");
 
+  sidebar.scrollTop = 375;
+  const chatScroll = sidebar.scrollTop;
+  const conversation = get(".conversation");
   codexTab.click();
+  check(win.location.pathname === base && win.location.hash.includes("source=codex") && get(".conversation") === conversation,
+    "Changing list source replaced the conversation");
   const deadline = Date.now() + 8000;
   while (!(await audit())["54-54"]) {
     check(Date.now() < deadline, "Codex request did not start");
@@ -124,53 +151,98 @@ async function exerciseArchive(base: string) {
   codexTab.click();
   await waitFor(() => count() === 1 && includesCodex(), "Codex did not display its cached first page");
   chatgpt.click();
-  await waitFor(() => count() === 50 && !includesCodex(), "ChatGPT did not restore the shared first page");
-  check(JSON.stringify(await audit()) === JSON.stringify({ "1-50": 1, "51-53": 2, "54-54": 1, "51-54": 1 }),
-    "Tab changes transferred a shared or cached batch again");
+  await waitFor(() => count() === 53 && sidebar.scrollTop === chatScroll && !includesCodex(),
+    "ChatGPT did not restore its loaded range and scroll");
+  check((await audit())["1-50"] === 1 && (await audit())["51-53"] === 2 && (await audit())["54-54"] === 1 &&
+    (await audit())["51-54"] === 1, "Tab changes transferred a shared or cached batch again");
+  check(get<HTMLAnchorElement>("#message-user a[data-i18n=permalink]").href.includes("&source=chatgpt&anchor="),
+    "Permalink did not preserve the explicit tab");
 
   const staticFrame = document.querySelector<HTMLIFrameElement>("#static")!;
-  check(staticFrame.contentDocument!.querySelectorAll("#conversation-list li").length === 50 &&
-    staticFrame.contentDocument!.querySelector('[rel="next"]')?.getAttribute("href") === base + "list/all-2.html",
-    "Pagination failed with JavaScript disabled");
-  const navigate = (target: HTMLIFrameElement, action: () => void) => {
-    const loaded = new Promise<void>((resolve) => target.addEventListener("load", () => resolve(), { once: true }));
-    action();
-    return loaded;
+  check(staticFrame.contentDocument!.querySelector("noscript")?.textContent?.includes("Enable JavaScript") &&
+    !staticFrame.contentDocument!.querySelector("#conversation-list li"), "JavaScript-disabled notice is missing");
+  const follow = (href: string) => {
+    const link = doc.createElement("a");
+    link.href = href;
+    doc.body.append(link);
+    link.click();
+    link.remove();
   };
-  await navigate(staticFrame, () => staticFrame.contentDocument!.querySelector<HTMLAnchorElement>('[rel="next"]')!.click());
-  check(staticFrame.contentDocument!.querySelectorAll("#conversation-list li").length === 4,
-    "The next static page did not open with JavaScript disabled");
-  const home = document.querySelector<HTMLIFrameElement>("#home")!;
-  const homeList = () => home.contentDocument!.querySelectorAll("#conversation-list li");
-  check(homeList().length === 50, "Home did not display the list from HTML");
-  await navigate(home, () => home.contentDocument!.querySelector<HTMLAnchorElement>('a[data-source="chatgpt"]')!.click());
-  check(homeList().length === 50 && (await audit())["1-50"] === 1, "Static tab navigation fetched list JSON");
-  home.contentDocument!.querySelector<HTMLButtonElement>("#load-more")!.click();
-  await waitFor(() => homeList().length === 53, "Load more did not append to the static list");
-  check((await audit())["51-53"] === 3 && homeList()[0].querySelector("a")?.pathname === base + "chatgpt/branch.html",
-    "Load more replaced the static list or requested the wrong batch");
+  const listLink = (id: string) => [...doc.querySelectorAll<HTMLAnchorElement>("#conversation-list a")]
+    .find((link) => new URLSearchParams(link.hash.slice(2)).get("c") === id)!;
+  win.scrollTo(0, 540);
+  const bodyScroll = win.scrollY;
+  listLink("chatgpt/archive-0").click();
+  while (!(await audit()).slow) {
+    check(Date.now() < deadline + 8000, "Slow body request did not start");
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  check(win.getComputedStyle(sidebar).display === "none", "Selecting a conversation did not close the mobile sidebar");
+  go("chatgpt/archive-1");
+  await waitFor(() => get('[data-i18n=bodyUnavailable]'), "Body failure did not offer a retry");
+  check(get<HTMLButtonElement>("#search-open").disabled === false, "Body failure disabled search");
+  get<HTMLButtonElement>("#main-content [data-i18n=retry]").click();
+  await waitFor(() => get("main h1")?.textContent === "Archived example 1", "Body retry did not recover");
+  await fetch("/release-body");
+  check((await audit()).cancelled === 1, "Obsolete body request was not aborted");
+  check(win.scrollY === 0 && get("main h1")?.textContent === "Archived example 1" && get(".site-header") === header,
+    "Rapid selection reloaded the shell, used stale content, or failed to reset scroll");
+  win.history.go(-2);
+  try {
+    await waitFor(() => win.location.hash.includes("c=chatgpt/branch") && get(".conversation") &&
+      Math.abs(win.scrollY - bodyScroll) < 1 && Math.abs(sidebar.scrollTop - chatScroll) < 1 && count() === 53,
+    "Back did not restore the conversation, body scroll, or full list");
+  } catch (error) {
+    throw new Error(`${error} (${win.location.hash}, ${get("main h1")?.textContent}, body ${win.scrollY}/${bodyScroll}, sidebar ${sidebar.scrollTop}/${chatScroll}, rows ${count()})`);
+  }
+  win.history.go(2);
+  await waitFor(() => win.location.hash === "#?c=chatgpt/archive-1" && get("main h1")?.textContent === "Archived example 1",
+    "Forward did not restore the conversation");
 
-  const desktop = document.createElement("iframe");
-  desktop.width = "1100";
-  const beforeDesktop = await audit();
-  await navigate(desktop, () => {
-    desktop.src = base + "chatgpt/branch.html";
-    document.body.append(desktop);
-  });
-  await waitFor(() => desktop.contentDocument!.querySelectorAll("#conversation-list li").length === 50,
-    "Desktop did not load an initial batch");
-  check(JSON.stringify(await audit()) === JSON.stringify({ ...beforeDesktop, "1-50": 2 }),
-    "Desktop requested more than one initial batch");
-  const codexFrame = document.querySelector<HTMLIFrameElement>("#codex")!;
-  const codex = codexFrame.contentDocument!;
-  check(Boolean(codex.querySelector(".turn-completed")) && Boolean(codex.querySelector(".turn-interrupted")) &&
-    Boolean(codex.querySelector(".turn-failed")) && Boolean(codex.querySelector(".excerpt code")) &&
-    Boolean(codex.querySelector("[data-i18n=diffUnavailable]")) &&
-    Boolean(codex.querySelector("[data-i18n=imageUnavailable]")), "Codex status, excerpt, or missing assets failed");
+  const future = url("chatgpt/archive-2");
+  await fetch("/publish");
+  follow(future);
+  await waitFor(() => get('[data-i18n=archiveUpdated]'), "Missing data after publication did not prompt reload");
+  check(get<HTMLButtonElement>("#main-content [data-i18n=reload]"), "Missing reload action");
+
+  follow(url("chatgpt/absent"));
+  await waitFor(() => get('[data-i18n=notFound]'), "Unknown conversation did not show Page not found");
+
+  const openFrame = (src: string, width: string) => {
+    const iframe = document.createElement("iframe");
+    iframe.src = src;
+    iframe.width = width;
+    document.body.append(iframe);
+    return iframe;
+  };
+  const direct = openFrame(branchUrl + "&source=all&anchor=message-edited", "420");
+  const directDoc = () => direct.contentDocument!;
+  await waitFor(() => directDoc().querySelector("#message-edited:not([hidden])"), "Direct permalink did not reveal alternate branch");
+  check(!directDoc().querySelector("#conversation-list li"), "Direct mobile permalink fetched list data");
+  direct.contentWindow!.location.reload();
+  await waitFor(() => directDoc().querySelector("#message-edited:not([hidden])") &&
+    direct.contentWindow!.performance.getEntriesByType("navigation").some((item) => (item as PerformanceNavigationTiming).type === "reload"),
+  "Reload did not restore the permalink");
+  direct.remove();
+
+  const desktop = openFrame(base, "1100");
+  const desktopDoc = () => desktop.contentDocument!;
+  await waitFor(() => desktopDoc().querySelectorAll("#conversation-list li").length === 50, "Desktop home did not load the first batch");
+  desktopDoc().querySelector<HTMLAnchorElement>('a[data-source="chatgpt"]')!.click();
+  await waitFor(() => desktopDoc().querySelectorAll("#conversation-list li").length === 50, "Desktop source did not display its first batch");
+  check(desktop.contentWindow!.location.hash === "#?source=chatgpt", "Desktop source URL is wrong");
+
+  const codexFrame = openFrame(url("codex/task"), "420");
+  const codexDoc = () => codexFrame.contentDocument!;
+  await waitFor(() => codexDoc().querySelector(".turn-completed"), "Codex conversation did not load");
+  const codex = codexDoc();
+  check(Boolean(codex.querySelector(".turn-interrupted")) && Boolean(codex.querySelector(".turn-failed")) &&
+    Boolean(codex.querySelector(".excerpt code")) && Boolean(codex.querySelector("[data-i18n=diffUnavailable]")) &&
+    Boolean(codex.querySelector("[data-i18n=imageUnavailable]")) && codex.documentElement.lang === "ja" &&
+    codex.documentElement.dataset.theme === "dark", "Codex features, language or theme did not apply to the loaded body");
   check(!codex.querySelector("#conversation-list li"), "Closed mobile Codex sidebar loaded a batch");
   codexFrame.width = "1100";
   await waitFor(() => codex.querySelectorAll("#conversation-list li").length === 1, "Widening the viewport did not load Codex");
-  check((await audit())["54-54"] === 2, "Widening the viewport did not request the service's first batch");
 
   const searchOpen = get<HTMLButtonElement>("#search-open");
   searchOpen.click();
@@ -183,17 +255,19 @@ async function exerciseArchive(base: string) {
     query.dispatchEvent(event("input"));
     await waitFor(() => state() === "complete", `Search did not complete for ${value}`);
     const urls = [...doc.querySelectorAll("#search-results a")].map((link) => link.getAttribute("href"));
-    check(JSON.stringify(urls) === JSON.stringify(expected.map((url) => base + url.slice(1))),
+    check(JSON.stringify(urls) === JSON.stringify(expected.map((id) => url(id))),
       `Unexpected results for ${value}: ${urls}`);
   }
   await waitFor(() => state() === "recent", "Search UI did not load");
-  await searchFor("日本語 responseword", false, ["/chatgpt/branch.html"]);
+  await searchFor("日本語 responseword", false, ["chatgpt/branch"]);
   await searchFor("afterendpointtoken", false, []);
   await searchFor("snippetToken", false, []);
-  await searchFor("snippetToken", true, ["/chatgpt/branch.html"]);
-  await searchFor("excerptneedle", true, ["/codex/task.html"]);
-  await searchFor("diffneedle", true, ["/codex/task.html"]);
-  code.checked = false;
+  await searchFor("snippetToken", true, ["chatgpt/branch"]);
+  await searchFor("excerptneedle", true, ["codex/task"]);
+  await searchFor("diffneedle", true, ["codex/task"]);
+  code.checked = true;
+  const order = get<HTMLSelectElement>("#search-order");
+  order.value = "title-first";
   query.value = "Archived example";
   query.dispatchEvent(event("input"));
   await waitFor(() => state() === "complete", "Broad search did not complete");
@@ -211,6 +285,18 @@ async function exerciseArchive(base: string) {
   get<HTMLButtonElement>("#search-previous").click();
   await waitFor(() => page() === "3ページ中 2ページ", "Previous page did not load");
   check(links().join() === second.join(), "Previous returned a different page");
+  const searchDialog = get<HTMLDialogElement>("#search-dialog");
+  searchDialog.scrollTop = 185;
+  const searchScroll = searchDialog.scrollTop;
+  check(searchScroll > 0, "Search fixture did not scroll");
+  await new Promise((resolve) => setTimeout(resolve, 40));
+  get<HTMLAnchorElement>("#search-results a").click();
+  check(!searchDialog.open, "Selecting a search result did not close search");
+  await waitFor(() => get("main h1")?.textContent?.startsWith("Archived example"), "Search result did not open");
+  searchOpen.click();
+  check(searchDialog.open && page() === "3ページ中 2ページ" && links().join() === second.join() &&
+    query.value === "Archived example" && code.checked && order.value === "title-first" && searchDialog.scrollTop === searchScroll,
+  "Reopening search did not restore its query, conditions, results page, or scroll");
 }
 
 const media: Record<string, string> = {
@@ -223,10 +309,10 @@ test("archive browsing and search work in each configured browser", { timeout: 1
   const base = "/private/archive/";
   await fixture.configure(search, base);
   const record = chatRecord("branch", "Fixture conversation", "日本語の質問", [
-    "responseword citeturn0search0", "", "## Heading", "", "Inline \\(x^2\\)", "",
+    "responseword citeturn0search0", "", "## Heading", "", "[Heading link](#heading)", "", "Inline \\(x^2\\)", "",
     "| A | B |", "| --- | --- |", "| 1 | 2 |", "", "~~~js", "const snippetToken = 1;", "~~~", "",
     "~~~mermaid", "flowchart TD", "A --> B", "~~~", "", "![external](https://example.invalid/external.png)", "",
-    "First note[^same].", "", "[^same]: Note text.", "", "[Download](sandbox:/mnt/data/missing.csv)",
+    "First note[^脚注].", "", "[^脚注]: Note text.", "", "[Download](sandbox:/mnt/data/missing.csv)",
   ].join("\n"));
   const branch = {
     ...record, is_archived: true, is_starred: true, default_model_slug: "fixture-model",
@@ -241,7 +327,7 @@ test("archive browsing and search work in each configured browser", { timeout: 1
       later: { parent: "assistant", message: { author: { role: "user" },
         content: { content_type: "text", parts: ["afterendpointtoken"] } } },
       edited: { ...record.mapping.user, message: { ...record.mapping.user.message,
-        content: { content_type: "text", parts: ["Edited question[^same].\n\n[^same]: Other note."] } } },
+        content: { content_type: "text", parts: ["Edited question[^脚注].\n\n[^脚注]: Other note."] } } },
     },
   };
   await Promise.all([
@@ -284,6 +370,9 @@ test("archive browsing and search work in each configured browser", { timeout: 1
   const siteJs = await readFile(join(fixture.output, "assets/site.js"), "utf8");
   assert.match(siteJs, /chatgpt:53,codex:1/);
   assert.ok(siteJs.includes(hash));
+  const mappingFiles = await readdir(join(fixture.output, "body-map"));
+  assert.equal(mappingFiles.length, 256);
+  assert.ok(mappingFiles.every((file) => siteJs.includes(file)));
   const published = await readFile(join(fixture.output, "search/manifest.json"), "utf8");
   await writeFile(join(fixture.chatgpt, "broken.json"), "{");
   const broken = fixture.build();
@@ -293,8 +382,8 @@ test("archive browsing and search work in each configured browser", { timeout: 1
   const attachmentFiles = await readdir(join(fixture.output, "attachments"));
   assert.equal(attachmentFiles.length, 2);
   assert.ok(attachmentFiles.some((file) => file.endsWith(".bin")));
-  const chatHtml = await readFile(join(fixture.output, "chatgpt/branch.html"), "utf8");
-  assert.match(chatHtml, /href="#message-assistant-reference-1"/);
+  const { html: chatHtml } = await readBody(fixture.output, "chatgpt/branch");
+  assert.match(chatHtml, /href="[^"]+#\?c=chatgpt\/branch(?:&amp;|&#x26;)anchor=message-assistant-reference-1"/);
   assert.match(chatHtml, /href="https:\/\/example.org\/"/);
   assert.match(chatHtml, /missing\.csv.*data-i18n="fileUnavailable"/);
   assert.match(chatHtml, /data-i18n="archived"/);
@@ -302,10 +391,13 @@ test("archive browsing and search work in each configured browser", { timeout: 1
   assert.match(chatHtml, /class="message-model">fixture-model</);
   const ids = [...chatHtml.matchAll(/\sid="([^"]+)"/g)].map((match) => match[1]);
   assert.equal(new Set(ids).size, ids.length);
-  const codexHtml = await readFile(join(fixture.output, "codex/task.html"), "utf8");
+  const { html: codexHtml } = await readBody(fixture.output, "codex/task");
   assert.doesNotMatch(codexHtml, /unrelated top|unrelated bottom/);
   assert.match(codexHtml, /src\/example.ts:L2/);
 
+  const bodyFiles = Object.fromEntries(await Promise.all([
+    ["branch", "chatgpt/branch"], ["slow", "chatgpt/archive-0"], ["retry", "chatgpt/archive-1"], ["stale", "chatgpt/archive-2"],
+  ].map(async ([name, id]) => [`bodies/${await bodyHash(fixture.output, id)}.json`, name])));
   const browsers = await findBrowsers(search);
   await Promise.all(browsers.map(async (browser) => {
     let resolve!: () => void;
@@ -314,14 +406,16 @@ test("archive browsing and search work in each configured browser", { timeout: 1
     const requests: Record<string, number> = {};
     let releaseCodex!: () => void;
     const codexReady = new Promise<void>((done) => { releaseCodex = done; });
+    let releaseBody!: () => void;
+    const bodyReady = new Promise<void>((done) => { releaseBody = done; });
+    let publishedNewer = false;
     const server = createServer(async (request, response) => {
       const url = request.url ?? "/";
       if (url === "/") {
         response.writeHead(200, { "Content-Type": "text/html" }).end(`<!doctype html><meta charset="utf-8">
-          <iframe id="conversation" src="${base}chatgpt/branch.html" width="420" height="720"></iframe>
-          <iframe id="static" sandbox="allow-same-origin" src="${base}"></iframe>
-          <iframe id="home" src="${base}" width="1100"></iframe>
-          <iframe id="codex" src="${base}codex/task.html"></iframe><script src="/test.js"></script>`);
+          <iframe id="conversation" src="${base}#?c=chatgpt/branch" width="420" height="720"></iframe>
+          <iframe id="static" sandbox="allow-same-origin" src="${base}?no-js"></iframe>
+          <script src="/test.js"></script>`);
       } else if (url === "/test.js") {
         response.writeHead(200, { "Content-Type": "text/javascript; charset=utf-8" }).end(`addEventListener("load", async () => {
           try { await (${exerciseArchive})(${JSON.stringify(base)}); await fetch("/result", { method: "POST", body: "ok" }); }
@@ -332,6 +426,12 @@ test("archive browsing and search work in each configured browser", { timeout: 1
       } else if (url === "/release-codex") {
         releaseCodex();
         response.writeHead(204).end();
+      } else if (url === "/release-body") {
+        releaseBody();
+        response.writeHead(204).end();
+      } else if (url === "/publish") {
+        publishedNewer = true;
+        response.writeHead(204).end();
       } else if (url === "/result") {
         let result = "";
         for await (const chunk of request) result += chunk.toString();
@@ -339,7 +439,20 @@ test("archive browsing and search work in each configured browser", { timeout: 1
         if (result === "ok") resolve();
         else reject(new Error(result));
       } else if (url.startsWith(base)) {
-        const file = url.slice(base.length) || "index.html";
+        const file = url.slice(base.length).split("?")[0] || "index.html";
+        const body = bodyFiles[file];
+        if (body) requests[body] = (requests[body] ?? 0) + 1;
+        if (file.startsWith("body-map/")) requests.mapping = (requests.mapping ?? 0) + 1;
+        if (file === "index.html" && !url.includes("no-js")) requests.index = (requests.index ?? 0) + 1;
+        if (body === "slow" && requests.slow === 1) {
+          response.once("close", () => { if (!response.writableFinished) requests.cancelled = 1; });
+          await bodyReady;
+          if (response.destroyed) return;
+        }
+        if ((body === "retry" && requests.retry === 1) || (body === "stale" && publishedNewer)) {
+          response.writeHead(body === "stale" ? 404 : 503, { "Cache-Control": "no-store" }).end();
+          return;
+        }
         const range = /^list\/[a-f\d]{16}\/(\d+-\d+)\.json$/.exec(file)?.[1];
         if (range) {
           requests[range] = (requests[range] ?? 0) + 1;
@@ -350,7 +463,10 @@ test("archive browsing and search work in each configured browser", { timeout: 1
           if (range === "54-54") await codexReady;
         }
         try {
-          const content = await readFile(join(fixture.output, file));
+          let content: Buffer | string = await readFile(join(fixture.output, file));
+          if (file === "index.html" && publishedNewer) {
+            content = content.toString().replace(/(name="archive-data-revision" content=")[a-f0-9]+/, '$1' + "e".repeat(64));
+          }
           response.writeHead(200, {
             "Content-Type": media[extname(file)] ?? "application/octet-stream", "Cache-Control": "no-store",
           }).end(content);

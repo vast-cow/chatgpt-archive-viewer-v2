@@ -16,13 +16,13 @@ import { collectPostings, collectShardPostings, intersectPostings, restoreIndex 
 import { collectSegmentations } from "../src/search/segmentation.ts";
 import { searchKinds } from "../src/search/types.ts";
 import type { ConversationDetails, SearchManifest, SegmentedDocument } from "../src/search/types.ts";
-import { listPath, listRange, pageSize } from "../src/archive/list.ts";
+import { listRange, pageSize } from "../src/archive/list.ts";
 import type { ListDocument } from "../src/archive/list.ts";
-import { publicPath } from "../src/templates/pages.ts";
+import { archiveUrl } from "../src/archive/route.ts";
 import { rankSearchResults } from "../src/client/search-results.ts";
 import { checkBrowserSearch } from "./browser-search.ts";
-import { createBuildFixture } from "./build-fixture.ts";
-import { conversationPageId, conversationPath, renderConversation } from "../src/build/conversation.ts";
+import { createBuildFixture, readBody } from "./build-fixture.ts";
+import { conversationPageId, renderConversation } from "../src/build/conversation.ts";
 import { restoreChatGPT } from "../src/archive/chatgpt.ts";
 import type { Attachments } from "../src/archive/attachments.ts";
 
@@ -136,7 +136,7 @@ test("math assets cover every conversation across builds and disappear when all 
     assert.equal(result.status, 0, result.stdout + result.stderr);
     assert.match(result.stdout, attempt === 0 ? /0 hits, 4 regenerated/ : /4 hits, 0 regenerated/);
     assert.equal(result.stdout.includes("Reused MathJax cache."), attempt === 1);
-    assert.match(result.stderr, /^\/archive\/nested\/chatgpt\/invalid\.html#message-user:1: Missing close brace\s*$/);
+    assert.match(result.stderr, /^\/archive\/nested\/#\?c=chatgpt\/invalid&anchor=message-user:1: Missing close brace\s*$/);
     const css = await published("assets/mathjax.css");
     assert.match(css, /mjx-mfrac\s*\{/);
     assert.match(css, /mjx-msqrt\s*\{/);
@@ -150,21 +150,21 @@ test("math assets cover every conversation across builds and disappear when all 
       assert.match(url, /^"\.\/fonts\/[\w-]+\.woff2"$/);
       assert.ok(fonts.includes(url.slice('"./fonts/'.length, -1)));
     }
-    const first = await published("chatgpt/first.html");
-    const second = await published("chatgpt/second.html");
-    for (const html of [first, second]) {
-      assert.match(html, /<link rel="stylesheet" href="\/archive\/nested\/assets\/mathjax\.css">/);
+    const first = await readBody(output, "chatgpt/first");
+    const second = await readBody(output, "chatgpt/second");
+    for (const { html, hasMath } of [first, second]) {
+      assert.equal(hasMath, true);
       assert.doesNotMatch(html, /<svg|<script[^>]+src="[^"]*mathjax/i);
     }
-    assert.equal((first.match(/jax="CHTML"[^>]*>/g) ?? []).length, 3);
-    assert.equal((first.match(/jax="CHTML"[^>]*display="true"/g) ?? []).length, 1);
-    assert.match(second, /jax="CHTML"[^>]*display="true"/);
-    const invalid = await published("chatgpt/invalid.html");
+    assert.equal((first.html.match(/jax="CHTML"[^>]*>/g) ?? []).length, 3);
+    assert.equal((first.html.match(/jax="CHTML"[^>]*display="true"/g) ?? []).length, 1);
+    assert.match(second.html, /jax="CHTML"[^>]*display="true"/);
+    const { html: invalid, hasMath } = await readBody(output, "chatgpt/invalid");
+    assert.equal(hasMath, false);
     assert.match(invalid, /<code>\\frac\{&lt;&amp;<\/code>/);
     assert.doesNotMatch(invalid, /<mjx-/);
-    for (const file of ["chatgpt/invalid.html", "chatgpt/plain.html", "index.html", "404.html"]) {
-      assert.doesNotMatch(await published(file), /mathjax\.css/);
-    }
+    assert.equal((await readBody(output, "chatgpt/plain")).hasMath, false);
+    assert.doesNotMatch(await published("index.html"), /mathjax\.css/);
   }
   await writeChat("second", String.raw`$$\sum_{i=1}^n i$$`);
   const changed = build();
@@ -177,7 +177,7 @@ test("math assets cover every conversation across builds and disappear when all 
   await Promise.all([rm(join(chatgpt, "first.json")), rm(join(chatgpt, "second.json"))]);
   const result = build();
   assert.equal(result.status, 0, result.stdout + result.stderr);
-  assert.match(result.stderr, /^\/archive\/nested\/chatgpt\/invalid\.html#message-user:1: Missing close brace\s*$/);
+  assert.match(result.stderr, /^\/archive\/nested\/#\?c=chatgpt\/invalid&anchor=message-user:1: Missing close brace\s*$/);
   assert.ok(!(await readdir(assets)).some((file) => file === "mathjax.css" || file === "fonts"));
 });
 
@@ -266,7 +266,7 @@ test("the fixture conversations build with stable sources, static math and equiv
   assert.ok(conversations.length > pageSize, "The fixture must exercise pagination");
   const base = siteBase();
   const pages = Math.ceil(conversations.length / pageSize);
-  const urls = conversations.map((doc) => publicPath(base, conversationPath(conversationPageId(doc))));
+  const urls = conversations.map((doc) => archiveUrl(base.pathname, { conversation: conversationPageId(doc) }));
   const hash = async (filename: string) =>
     createHash("sha256").update(await readFile(join(input, filename))).digest("hex");
   const before = await Promise.all(filenames.map(hash));
@@ -274,18 +274,12 @@ test("the fixture conversations build with stable sources, static math and equiv
   assert.equal(result.status, 0, result.stdout + result.stderr);
   assert.equal(result.stderr, "");
   const files = await readdir(output);
-  assert.deepEqual(files.filter((file) => file.endsWith(".html")).sort(), ["404.html", "index.html"]);
-  assert.equal((await readdir(join(output, "chatgpt"))).length, conversations.length);
+  assert.deepEqual((await readdir(output, { recursive: true })).filter((file) => file.endsWith(".html")), ["index.html"]);
+  assert.equal((await readdir(join(output, "bodies"))).length, conversations.length);
+  assert.equal((await readdir(join(output, "body-map"))).length, 256);
   assert.deepEqual(await Promise.all(filenames.map(hash)), before);
-  const listedUrls = [];
-  for (let page = 1; page <= pages; page++) {
-    const html = await readFile(join(output, listPath("all", page).slice(1) || "index.html"), "utf8");
-    assert.doesNotMatch(html, /mathjax\.css/);
-    listedUrls.push(...Array.from(html.matchAll(/class="conversation-entry"><a href="([^"]+)"/g), (match) => match[1]));
-  }
-  assert.deepEqual(listedUrls, urls);
-  const featuredUrl = urls[conversations.findIndex(({ id }) => id === "Linux DNS #+ 日本語")];
-  const featured = await readFile(join(output, featuredUrl), "utf8");
+  const featuredId = conversationPageId(conversations.find(({ id }) => id === "Linux DNS #+ 日本語")!);
+  const { html: featured } = await readBody(output, featuredId);
   assert.match(featured, /class="math math-display"><mjx-container[^>]+jax="CHTML"/);
   assert.match(featured, /class="math math-inline"><mjx-container[^>]+jax="CHTML"/);
   assert.match(featured, /<svg[^>]+data-mermaid-version/);

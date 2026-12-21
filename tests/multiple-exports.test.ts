@@ -8,11 +8,12 @@ import { test } from "node:test";
 import type { TestContext } from "node:test";
 import { search } from "../site.config.ts";
 import type { ListDocument } from "../src/archive/list.ts";
+import { archiveUrl } from "../src/archive/route.ts";
 import { pathSegment } from "../src/archive/types.ts";
 import { findBrowsers, withBrowser } from "../src/search/browsers.ts";
 import { collectPostings, intersectPostings, restoreIndex } from "../src/search/engine.ts";
 import type { ConversationDetails, SearchManifest } from "../src/search/types.ts";
-import { chatRecord, createBuildFixture } from "./build-fixture.ts";
+import { chatRecord, createBuildFixture, readBody } from "./build-fixture.ts";
 
 const browserConfig = { ...search, browsers: { chrome: true, chromium: false, firefox: false, webkitgtk: false } };
 const base = "/private/exports/";
@@ -90,19 +91,18 @@ test("discovery accepts manifest-owned directories and rejects missing, nested-o
   await writeExport(archive, [[record]], [], { "sites/export_manifest.json": sitesManifest });
   const built = buildArchive();
   assert.equal(built.status, 0, built.stdout + built.stderr);
-  const outputPage = join(output, "chatgpt/conventional.html");
-  const before = await readFile(outputPage, "utf8");
+  const before = await readBody(output, "chatgpt/conventional");
   const searchPath = join(output, "search/manifest.json");
   const beforeSearch = await readFile(searchPath, "utf8");
-  assert.deepEqual(await readdir(join(output, "chatgpt")), ["conventional.html"]);
+  assert.equal((await readdir(join(output, "bodies"))).length, 1);
   const rootManifest = await readFile(manifest, "utf8");
   await writeExport(child, [[record]]);
   failsWith(/Cannot mix a direct archive export with child input directory "child"/);
   await rm(child, { recursive: true });
   await writeExport(archive, [[record, record]], [], { "sites/export_manifest.json": sitesManifest });
-  failsWith(/Duplicate conversation URL \/chatgpt\/conventional\.html/);
+  failsWith(/Duplicate conversation URL \/private\/exports\/#\?c=chatgpt\/conventional/);
   await writeFile(manifest, rootManifest);
-  assert.equal(await readFile(outputPage, "utf8"), before);
+  assert.deepEqual(await readBody(output, "chatgpt/conventional"), before);
   assert.equal(await readFile(searchPath, "utf8"), beforeSearch);
   assert.equal(await readFile(join(sites, "export_manifest.json"), "utf8"), sitesManifest);
 });
@@ -132,7 +132,7 @@ test("multiple exports preserve every page, isolate attachments, and update the 
     return result.stdout;
   }
   build(0, 7);
-  assert.match(await readFile(join(output, "chatgpt/shared.html"), "utf8"), /Upperneedle/);
+  assert.match((await readBody(output, "chatgpt/shared")).html, /Upperneedle/);
 
   await writeExport(low, [[attachedRecord("Lowerneedle")]], [], {
     "conversation_asset_file_names.json": '{"file-shared.dat":"Missing file.txt"}',
@@ -149,11 +149,9 @@ test("multiple exports preserve every page, isolate attachments, and update the 
   const ordered = ["chatgpt/latest", "chatgpt/shared", `chatgpt/${literalId}`, `chatgpt/${encodedId}`, "chatgpt/identical",
     "chatgpt/shared~2", "chatgpt/identical~2", `chatgpt/${encodedId}~2`, "chatgpt/shared~3", "chatgpt/old",
     "codex/shared", "codex/next", "codex/shared~2"];
-  const url = (id: string) => base + id + ".html";
-  const page = (id: string) => readFile(join(output, id + ".html"), "utf8");
+  const url = (id: string) => archiveUrl(base, { conversation: id });
+  const body = async (id: string) => (await readBody(output, id)).html;
   async function list(ids: string[]) {
-    const html = await readFile(join(output, "index.html"), "utf8");
-    assert.deepEqual([...html.matchAll(/class="conversation-entry"><a href="([^"]+)"/g)].map((match) => match[1]), ids.map(url));
     const listDirectory = join(output, "list");
     const hash = (await readdir(listDirectory)).find((name) => /^[a-f0-9]{16}$/.test(name))!;
     const json: ListDocument[] = JSON.parse(await readFile(join(listDirectory, hash, `1-${ids.length}.json`), "utf8"));
@@ -175,9 +173,8 @@ test("multiple exports preserve every page, isolate attachments, and update the 
   assert.deepEqual(await searchFor("identicalneedle"), ["chatgpt/identical", "chatgpt/identical~2"].map(url));
   assert.deepEqual(await searchFor("middlecodex"), [url("codex/shared~2")]);
   for (const [id, text] of [["chatgpt/shared", "Upper"], ["chatgpt/shared~2", "Middle"]]) {
-    const html = await page(id);
+    const html = await body(id);
     assert.ok(html.includes(`${text}needle`));
-    assert.ok(html.includes(`data-current="${id}"`));
     for (const content of [text + " attachment", common]) {
       const file = digest(content) + ".bin";
       assert.ok(html.includes(`href="${base}attachments/${file}"`));
@@ -186,7 +183,7 @@ test("multiple exports preserve every page, isolate attachments, and update the 
     assert.ok(html.includes(`download="${text} attachment.txt"`));
   }
   assert.equal((await readdir(join(output, "attachments"))).length, 3);
-  const missing = await page("chatgpt/shared~3");
+  const missing = await body("chatgpt/shared~3");
   assert.match(missing, /Lowerneedle[\s\S]*Missing file\.txt.*data-i18n="fileUnavailable"/);
   assert.doesNotMatch(missing, /\/attachments\//);
   await checkBrowsing(output, work, ordered.map(url));
@@ -195,9 +192,9 @@ test("multiple exports preserve every page, isolate attachments, and update the 
   build(3, 3);
   const remaining = ["chatgpt/latest", "chatgpt/shared", "chatgpt/identical", `chatgpt/${encodedId}`, "chatgpt/shared~2", "codex/shared"];
   await list(remaining);
-  assert.match(await page("chatgpt/shared"), /Middleneedle/);
-  assert.match(await page("chatgpt/shared~2"), /Lowerneedle/);
-  await assert.rejects(page("chatgpt/shared~3"), { code: "ENOENT" });
+  assert.match(await body("chatgpt/shared"), /Middleneedle/);
+  assert.match(await body("chatgpt/shared~2"), /Lowerneedle/);
+  await assert.rejects(body("chatgpt/shared~3"), /Missing built conversation/);
   assert.deepEqual(await searchFor("upperneedle"), []);
   assert.deepEqual(await searchFor("middleneedle"), [url("chatgpt/shared")]);
   assert.deepEqual(await searchFor("lowerneedle"), [url("chatgpt/shared~2")]);
@@ -221,14 +218,14 @@ async function exerciseMultipleExports(base: string, ordered: string[]) {
       await new Promise((resolve) => setTimeout(resolve, 20));
     }
   }
-  const urls = (links: HTMLAnchorElement[]) => links.map((link) => link.pathname);
-  check(urls(list()).join() === ordered.join(), "All tab did not list both services in order");
-  const second = base + "chatgpt/shared~2.html";
-  const loaded = new Promise<void>((resolve) => frame.addEventListener("load", () => resolve(), { once: true }));
-  list().find((link) => link.pathname === second)!.click();
-  await loaded;
-  check(doc().querySelector(".prose")?.textContent?.includes("Middleneedle"), "List link opened the wrong copy");
-  await waitFor(() => list().length === 10, "ChatGPT sidebar did not load");
+  const urls = (links: HTMLAnchorElement[]) => links.map((link) => link.pathname + link.hash);
+  await waitFor(() => list().length === ordered.length, "All tab did not load");
+  check(urls(list()).join() === ordered.map((url) => url + "&source=all").join(), "All tab did not list both services in order");
+  const second = base + "#?c=chatgpt/shared~2&source=all";
+  const header = doc().querySelector(".site-header");
+  list().find((link) => link.pathname + link.hash === second)!.click();
+  await waitFor(() => doc().querySelector(".prose")?.textContent?.includes("Middleneedle"), "List link opened the wrong copy");
+  check(doc().querySelector(".site-header") === header, "The archive shell was reloaded");
   check(urls(list().filter((link) => link.getAttribute("aria-current") === "page")).join() === second,
     "Conversation sidebar marked the wrong copy current");
 
@@ -243,11 +240,11 @@ async function exerciseMultipleExports(base: string, ordered: string[]) {
     check(results.join() === paths.map((path) => base + path).join(), `Wrong search results for ${term}: ${results}`);
   }
   await waitFor(() => state() === "recent", "Search did not load");
-  await searchFor("Identicalneedle", ["chatgpt/identical.html", "chatgpt/identical~2.html"]);
-  await searchFor("Upperneedle", ["chatgpt/shared.html"]);
-  await searchFor("Middleneedle", ["chatgpt/shared~2.html"]);
-  await searchFor("Lowerneedle", ["chatgpt/shared~3.html"]);
-  await searchFor("Middlecodex", ["codex/shared~2.html"]);
+  await searchFor("Identicalneedle", ["#?c=chatgpt/identical", "#?c=chatgpt/identical~2"]);
+  await searchFor("Upperneedle", ["#?c=chatgpt/shared"]);
+  await searchFor("Middleneedle", ["#?c=chatgpt/shared~2"]);
+  await searchFor("Lowerneedle", ["#?c=chatgpt/shared~3"]);
+  await searchFor("Middlecodex", ["#?c=codex/shared~2"]);
 }
 
 async function checkBrowsing(output: string, work: string, ordered: string[]) {

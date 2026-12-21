@@ -6,7 +6,7 @@ import { availableParallelism } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { search } from "../site.config.ts";
-import { chatRecord, createBuildFixture } from "./build-fixture.ts";
+import { chatRecord, createBuildFixture, bodyHash, readBody } from "./build-fixture.ts";
 
 const oneBrowser = { ...search, browsers: { chrome: true, chromium: false, firefox: false, webkitgtk: false } };
 
@@ -23,7 +23,7 @@ test("render cache tracks conversation and attachment changes independently of l
 
   const renderCache = join(cache, "render", "conversations");
   const name = (id: string) => createHash("sha256").update("chatgpt/" + id).digest("hex") + ".json";
-  const attachedPage = () => readFile(join(output, "chatgpt", "attached.html"), "utf8");
+  const attachedPage = async () => (await readBody(output, "chatgpt/attached")).html;
   const assets = () => readdir(join(output, "attachments"));
   function build(hits: number, regenerated: number, args: string[] = []) {
     const result = fixture.build(args);
@@ -35,18 +35,26 @@ test("render cache tracks conversation and attachment changes independently of l
   build(0, 2);
   assert.deepEqual((await readdir(renderCache)).sort(), [name("attached"), name("plain")].sort());
   const [firstFile] = await assets();
+  const initialBodyHash = await bodyHash(output, "chatgpt/attached");
+  const plainHash = await bodyHash(output, "chatgpt/plain");
+  const initialMaps = await readdir(join(output, "body-map"));
   assert.ok(firstFile);
   assert.ok((await attachedPage()).includes("/attachments/" + firstFile));
   await appendFile(join(directory, "src/templates/pages.ts"), "\n// Layout cache test\n");
   await appendFile(join(directory, "site.config.ts"), '\nsite.title = "New Site Name";\n');
   build(2, 0, ["--refresh-search-cache"]);
-  assert.match(await attachedPage(), /Attached · New Site Name/);
+  assert.match(await readFile(join(output, "index.html"), "utf8"), /New Site Name/);
+  assert.equal(await bodyHash(output, "chatgpt/attached"), initialBodyHash);
+  assert.deepEqual(await readdir(join(output, "body-map")), initialMaps);
   assert.deepEqual(await assets(), [firstFile]);
 
   await fixture.attachment("file-example.dat", Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]));
   build(1, 1);
   const [image] = await assets();
   assert.match(image, /\.png$/);
+  assert.notEqual(await bodyHash(output, "chatgpt/attached"), initialBodyHash);
+  assert.equal(await bodyHash(output, "chatgpt/plain"), plainHash);
+  assert.equal((await readdir(join(output, "body-map"))).filter((name) => !initialMaps.includes(name)).length, 1);
   assert.ok((await attachedPage()).includes(`<img src="/attachments/${image}"`));
   await rm(join(archive, "file-example.dat"));
   build(1, 1);
@@ -133,8 +141,8 @@ test("worker limits preserve output and warning order, and an unexpected exit pr
     } else {
       sequential = hashes;
       warnings = result.stderr;
-      assert.match(warnings, /first\.html[^\n]+unclosed code fence\n.*math\.html[^\n]+Missing close brace\n.*last\.html[^\n]+unclosed code fence/);
-      const session = await readFile(join(output, "codex/session.html"), "utf8");
+      assert.match(warnings, /first&anchor=[^\n]+unclosed code fence\n.*math&anchor=[^\n]+Missing close brace\n.*last&anchor=[^\n]+unclosed code fence/);
+      const { html: session } = await readBody(output, "codex/session");
       assert.match(session, /file\.ts:L1/);
       assert.match(session, /class="shiki/);
       assert.match(session, /jax="CHTML"/);
@@ -176,7 +184,7 @@ test("oversized Markdown survives worker input and output spilling", { timeout: 
   ]));
   const result = fixture.build();
   assert.equal(result.status, 0, result.stdout + result.stderr);
-  const html = await readFile(join(output, "chatgpt/oversized.html"), "utf8");
+  const { html } = await readBody(output, "chatgpt/oversized");
   assert.ok(html.includes(`<pre><code>${payload}</code></pre>`));
   assert.ok(html.includes(`~~~unrecognized-language\n${payload}\n~~~</template>`));
   assert.match(html, /id="message-alternate"[\s\S]*?data-parent="" hidden>/);

@@ -1,5 +1,8 @@
-import { listPath, listRange } from "../archive/list.ts";
+import { listRange, listSources } from "../archive/list.ts";
 import type { ListDocument, ListSource } from "../archive/list.ts";
+import { archiveUrl, conversationSource, parseArchiveRoute } from "../archive/route.ts";
+import type { ArchiveRoute } from "../archive/route.ts";
+import { archiveBase, fetchArchiveJson, hasNewArchive } from "./archive-data.ts";
 import { messageCountLabel } from "./labels.ts";
 import type { Label } from "./labels.ts";
 
@@ -7,38 +10,53 @@ declare const __ARCHIVE_CHATGPT_COUNT__: number;
 declare const __ARCHIVE_CODEX_COUNT__: number;
 declare const __ARCHIVE_LIST_HASH__: string;
 
-export function setupSidebar(translate: (key: Label) => string) {
+interface Tab {
+  source: ListSource;
+  page: number;
+  entries: HTMLLIElement[];
+  links: Map<string, HTMLAnchorElement>;
+  scroll: number;
+  loading: boolean;
+  failure?: "retry" | "reload";
+}
+
+export interface SidebarView {
+  scroll: number;
+  open: boolean;
+}
+
+export function setupSidebar(translate: (key: Label) => string, localize: (root: ParentNode) => void) {
   const counts = { chatgpt: __ARCHIVE_CHATGPT_COUNT__, codex: __ARCHIVE_CODEX_COUNT__ };
-  const base = new URL("../", import.meta.url);
+  const base = archiveBase.pathname;
   const sidebar = document.querySelector<HTMLElement>("#archive-sidebar")!;
   const toggle = document.querySelector<HTMLButtonElement>("#sidebar-toggle")!;
   const tabs = [...sidebar.querySelectorAll<HTMLAnchorElement>("a[data-source]")];
   const list = sidebar.querySelector<HTMLOListElement>("#conversation-list")!;
   const more = sidebar.querySelector<HTMLButtonElement>("#load-more")!;
   const status = sidebar.querySelector<HTMLElement>("#list-status")!;
-  const staticLink = sidebar.querySelector<HTMLAnchorElement>(".static-list-link");
-  const staticPage = sidebar.classList.contains("list-page");
   const mobile = matchMedia("(max-width: 48rem)");
   const cache = new Map<string, Promise<ListDocument[]>>();
-  let openOnMobile = staticPage;
-  let selection = {
-    source: sidebar.dataset.source as ListSource,
-    page: staticPage ? Number(sidebar.dataset.page) + 1 : 1,
-    loading: false,
-    failed: false,
-  };
+  const states = new Map(listSources.map((source): [ListSource, Tab] =>
+    [source, { source, page: 1, entries: [], links: new Map(), scroll: 0, loading: false }]));
+  let selection = states.get("all")!;
+  let current: string | undefined;
+  let open = false;
+  let requestedScroll: number | undefined;
 
   function translated(element: HTMLElement, key: Label) {
     element.dataset.i18n = key;
     element.textContent = translate(key);
   }
 
-  function entry(item: ListDocument) {
+  function entry(item: ListDocument, tab: Tab) {
     const li = document.createElement("li");
     li.className = "conversation-entry";
     const link = document.createElement("a");
-    link.href = item.url;
-    if (item.id === sidebar.dataset.current) link.setAttribute("aria-current", "page");
+    const route = parseArchiveRoute(new URL(item.url, archiveBase).hash);
+    route.source = tab.source === conversationSource(route.conversation) ? undefined : tab.source;
+    link.href = archiveUrl(base, route);
+    if (item.id === current) link.setAttribute("aria-current", "page");
+    tab.links.set(item.id, link);
     const title = document.createElement("strong");
     if (item.untitled) translated(title, "untitled");
     else title.textContent = item.title;
@@ -62,66 +80,73 @@ export function setupSidebar(translate: (key: Label) => string) {
     return li;
   }
 
+  function visible() {
+    return !mobile.matches || open;
+  }
+
+  function saveScroll() {
+    if (visible() && requestedScroll === undefined) selection.scroll = sidebar.scrollTop;
+    return requestedScroll ?? selection.scroll;
+  }
+
+  function restoreScroll() {
+    if (!visible() || requestedScroll === undefined) return;
+    sidebar.scrollTop = requestedScroll;
+    if (selection.entries.length || !listRange(counts, selection.source, selection.page)) {
+      selection.scroll = sidebar.scrollTop;
+      requestedScroll = undefined;
+    }
+  }
+
   function updateControls() {
-    const { source, page, loading, failed } = selection;
+    const { source, page, loading, failure } = selection;
     const range = listRange(counts, source, page);
-    const statusLabel = loading ? "listLoading" : failed ? "listUnavailable"
+    const statusLabel = loading ? "listLoading" : failure === "reload" ? "archiveUpdated" : failure ? "listUnavailable"
       : !range && !list.childElementCount ? "emptyList" : undefined;
     status.hidden = !statusLabel;
     if (statusLabel) translated(status, statusLabel);
-    else {
-      delete status.dataset.i18n;
-      status.textContent = "";
-    }
-    more.hidden = !range || (page === 1 && !failed);
+    else delete status.dataset.i18n;
+    more.hidden = !range || (page === 1 && !failure);
     more.setAttribute("aria-disabled", String(loading));
-    translated(more, failed ? "retry" : "loadMore");
-    if (staticLink) staticLink.href = new URL(listPath(source, failed ? page : 1).slice(1), base).href;
+    translated(more, failure ?? "loadMore");
   }
 
   function fetchPage(range: NonNullable<ReturnType<typeof listRange>>, retry: boolean) {
-    const url = new URL(`list/${__ARCHIVE_LIST_HASH__}/${range.file}`, base).href;
-    const existing = cache.get(url);
+    const existing = cache.get(range.file);
     if (existing) return existing;
-    const request = fetch(url, { cache: retry ? "reload" : "default" }).then(async (response) => {
-      if (!response.ok) throw new Error("Could not load conversations");
-      const items: ListDocument[] = await response.json();
+    const request = fetchArchiveJson(`list/${__ARCHIVE_LIST_HASH__}/${range.file}`, retry).then((items) => {
       if (!Array.isArray(items) || items.length !== range.end - range.start + 1) {
-        throw new Error("Invalid conversation page");
+        throw new Error("Invalid conversation list batch");
       }
-      return items;
+      return items as ListDocument[];
     }).catch((error) => {
-      cache.delete(url);
+      cache.delete(range.file);
       throw error;
     });
-    cache.set(url, request);
+    cache.set(range.file, request);
     return request;
   }
 
   async function loadPage() {
     const target = selection;
-    if (target.loading) return;
     const range = listRange(counts, target.source, target.page);
-    if (!range) {
-      if (target.page === 1) list.replaceChildren();
-      updateControls();
-      return;
-    }
-
+    if (target.loading || !range) return;
     target.loading = true;
     updateControls();
     try {
-      const items = await fetchPage(range, target.failed);
-      if (selection !== target) return;
-      const entries = items.map(entry);
-      const focus = document.activeElement === more;
-      if (target.page === 1) list.replaceChildren(...entries);
-      else list.append(...entries);
+      const items = await fetchPage(range, target.failure === "retry");
+      const entries = items.map((item) => entry(item, target));
+      target.entries.push(...entries);
       target.page++;
-      target.failed = false;
-      if (focus) entries[0]?.querySelector("a")?.focus();
+      target.failure = undefined;
+      if (selection === target) {
+        const focus = document.activeElement === more;
+        list.append(...entries);
+        restoreScroll();
+        if (focus) entries[0]?.querySelector("a")?.focus();
+      }
     } catch {
-      target.failed = true;
+      target.failure = await hasNewArchive() ? "reload" : "retry";
     } finally {
       target.loading = false;
       if (selection === target) updateControls();
@@ -129,33 +154,62 @@ export function setupSidebar(translate: (key: Label) => string) {
   }
 
   function loadWhenVisible() {
-    if (selection.page === 1 && !selection.failed && (!mobile.matches || openOnMobile)) void loadPage();
+    restoreScroll();
+    if (visible() && selection.page === 1 && !selection.failure) void loadPage();
   }
 
-  toggle.setAttribute("aria-expanded", String(openOnMobile));
+  function setOpen(value: boolean) {
+    if (open && !value) saveScroll();
+    open = value;
+    sidebar.classList.toggle("sidebar-closed", !value);
+    toggle.setAttribute("aria-expanded", String(value));
+    if (value) requestedScroll ??= selection.scroll;
+  }
+
   toggle.addEventListener("click", () => {
-    openOnMobile = !openOnMobile;
-    sidebar.classList.toggle("sidebar-open", openOnMobile);
-    sidebar.classList.toggle("sidebar-closed", !openOnMobile);
-    toggle.setAttribute("aria-expanded", String(openOnMobile));
+    setOpen(!open);
     loadWhenVisible();
   });
-  mobile.addEventListener("change", loadWhenVisible);
-  more.addEventListener("click", () => void loadPage());
-  if (!staticPage) {
-    for (const tab of tabs) tab.addEventListener("click", (event) => {
-      if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
-      event.preventDefault();
-      const source = tab.dataset.source as ListSource;
-      if (source === selection.source && selection.page <= 2 && !selection.failed) return;
-      selection = { source, page: 1, loading: false, failed: false };
-      for (const link of tabs) {
-        if (link === tab) link.setAttribute("aria-current", "page");
-        else link.removeAttribute("aria-current");
+  mobile.addEventListener("change", () => {
+    requestedScroll ??= selection.scroll;
+    loadWhenVisible();
+  });
+  sidebar.addEventListener("scroll", saveScroll, { passive: true });
+  more.addEventListener("click", () => {
+    if (selection.failure === "reload") location.reload();
+    else void loadPage();
+  });
+
+  return {
+    view: (): SidebarView => ({ scroll: saveScroll(), open }),
+    update(route: ArchiveRoute, view?: SidebarView, openOnMobile?: boolean) {
+      const source = route.source ?? conversationSource(route.conversation) ?? "all";
+      if (openOnMobile !== undefined || view) setOpen(view?.open ?? openOnMobile!);
+      const changedTab = selection.source !== source;
+      if (changedTab) {
+        saveScroll();
+        selection = states.get(source)!;
+        requestedScroll = selection.scroll;
+        list.replaceChildren(...selection.entries);
+        localize(list);
       }
-      void loadPage();
-    });
-  }
-  updateControls();
-  loadWhenVisible();
+      if (view) requestedScroll = view.scroll;
+      if (current !== route.conversation) {
+        for (const state of states.values()) {
+          if (current !== undefined) state.links.get(current)?.removeAttribute("aria-current");
+          if (route.conversation !== undefined) state.links.get(route.conversation)?.setAttribute("aria-current", "page");
+        }
+        current = route.conversation;
+      }
+      for (const tab of tabs) {
+        const tabSource = tab.dataset.source as ListSource;
+        tab.href = archiveUrl(base, { ...route, source: tabSource });
+        if (tabSource === source) tab.setAttribute("aria-current", "page");
+        else tab.removeAttribute("aria-current");
+      }
+      sidebar.classList.toggle("detail-sidebar", route.conversation !== undefined);
+      updateControls();
+      loadWhenVisible();
+    },
+  };
 }

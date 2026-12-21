@@ -1,4 +1,5 @@
 import type { ListDocument } from "../archive/list.ts";
+import { archiveUrl } from "../archive/route.ts";
 import { pathSegment } from "../archive/types.ts";
 import type { CodeExcerpt, Conversation, Message, PullRequest } from "../archive/types.ts";
 import { english } from "../client/labels.ts";
@@ -22,10 +23,6 @@ export interface RenderedConversation {
 
 export function conversationPageId({ source, id }: Pick<Conversation, "source" | "id">) {
   return `${source}/${pathSegment(id)}`;
-}
-
-export function conversationPath(pageId: string) {
-  return `/${pageId}.html`;
 }
 
 function preview(value: string) {
@@ -55,7 +52,8 @@ export async function renderConversation(
   conversation: Conversation, base: URL, renderers: Renderers, resolved: PublishedAttachment[][],
   pageId = conversationPageId(conversation),
 ): Promise<RenderedConversation> {
-  const url = publicPath(base, conversationPath(pageId));
+  const url = archiveUrl(base.pathname, { conversation: pageId });
+  const permalink = (anchor: string) => archiveUrl(base.pathname, { conversation: pageId, anchor });
   const title = titleText(conversation.title || english.untitled);
   const titleHtml = conversation.title ? title.html : label("untitled");
   const selected = new Set(conversation.selected);
@@ -111,8 +109,8 @@ export async function renderConversation(
     };
     async function markdown(source: string, scope: string) {
       if (!source) return { html: "", text: "" };
-      const parsed = parseMarkdown({ id: scope, filename: url + "#" + id, body: source }, warn);
-      const html = await renderMarkdown(parsed, renderers, warn, deferMath, localAttachment);
+      const parsed = parseMarkdown({ id: scope, filename: permalink(id), body: source }, warn);
+      const html = await renderMarkdown(parsed, renderers, warn, deferMath, localAttachment, permalink);
       if (inSearch) {
         body.push(parsed.search.body);
         headings.push(parsed.search.headings);
@@ -155,7 +153,7 @@ export async function renderConversation(
         ${message.model ? `<span class="message-model">${h(message.model)}</span>` : ""}
         ${message.status ? `<span class="turn-status turn-${message.status}">${label(message.status)}</span>` : ""}
         ${messageDate}
-        <div class="message-actions"><a href="#${id}" data-i18n="permalink">${english.permalink}</a>
+        <div class="message-actions"><a href="${h(permalink(id))}" data-i18n="permalink">${english.permalink}</a>
           ${message.markdown ? `<button type="button" class="js-only copy-message" data-i18n="copyMessage">${english.copyMessage}</button>` : ""}</div>
       </header>
       <div class="prose">${content.html}${attachmentItems(attachments, base)}${excerpts.join("")}${pulls.join("")}${references(message, id)}</div>${copy}
@@ -171,7 +169,7 @@ export async function renderConversation(
     <select id="branch-select"><option value="${h(conversation.selected.at(-1) ?? "")}" data-i18n="savedPath">${english.savedPath}</option>${options}</select></label>` : "";
   const toc = `<details class="toc"${firstQuestions.some(({ hidden }) => !hidden) ? "" : " hidden"} id="questions">
     <summary>${label("questions")}</summary><ol>${firstQuestions.map(({ id, text, hidden }) =>
-      `<li data-question="${h(id)}"${hidden ? " hidden" : ""}><a href="#message-${h(id)}"${text ? "" : ' data-i18n="noOpening"'}>${h(text || english.noOpening)}</a></li>`,
+      `<li data-question="${h(id)}"${hidden ? " hidden" : ""}><a href="${h(permalink("message-" + id))}"${text ? "" : ' data-i18n="noOpening"'}>${h(text || english.noOpening)}</a></li>`,
     ).join("")}</ol></details>`;
   const description = opening ?? "";
   const published = conversation.updated ?? conversation.created ?? lastDate ?? firstDate ?? "";

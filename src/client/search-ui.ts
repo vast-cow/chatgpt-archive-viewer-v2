@@ -2,6 +2,7 @@ import { validateSearchManifest } from "../search/manifest.ts";
 import { createIntlTokenizer } from "../search/tokenize.ts";
 import { detailsShardSize, searchManifestVersion, searchPageSize } from "../search/types.ts";
 import type { ConversationDetails, SearchManifest } from "../search/types.ts";
+import { hasNewArchive } from "./archive-data.ts";
 import type { Label } from "./labels.ts";
 import { appendHighlightedText, highlightTerms } from "./search-highlight.ts";
 import { searchOrderLabels, searchPage } from "./search-results.ts";
@@ -88,6 +89,7 @@ export function setupSearch(dialog: HTMLDialogElement, translate: (label: Label)
   let debounce: ReturnType<typeof setTimeout> | undefined;
   let watchdog: ReturnType<typeof setTimeout> | undefined;
   let composing = false;
+  let scroll = 0;
   let searchStatus: { state: SearchState; count: number; page: number } = { state: "loading", count: 0, page: 0 };
   let tokenizer: Promise<(text: string) => string[]> | undefined;
   let icuAttempts = 0;
@@ -182,7 +184,7 @@ export function setupSearch(dialog: HTMLDialogElement, translate: (label: Label)
   }
 
   function isCurrent(search: ActiveSearch) {
-    return active === search && dialog.open && !composing && !reload;
+    return active === search && !composing && !reload;
   }
 
   function pageDetails(search: ActiveSearch, page: SearchPage) {
@@ -264,6 +266,17 @@ export function setupSearch(dialog: HTMLDialogElement, translate: (label: Label)
     workerFailed = true;
     updateControls();
     if (active?.terms.length) showFallback(active);
+    const failedData = data;
+    void hasNewArchive().then((updated) => {
+      if (updated && workerFailed && data === failedData) requireReload();
+    });
+  }
+
+  function requireReload() {
+    reload = true;
+    cancelSearch();
+    stopWorker();
+    setStatus("reload");
   }
 
   async function showFinal(search: ActiveSearch, result: SearchPage) {
@@ -344,7 +357,7 @@ export function setupSearch(dialog: HTMLDialogElement, translate: (label: Label)
 
   function handleInput() {
     cancelSearch();
-    if (!dialog.open || composing || !data || reload) return;
+    if (composing || !data || reload) return;
     const raw = query.value.trim();
     if (!raw) {
       display(data.recent);
@@ -382,10 +395,7 @@ export function setupSearch(dialog: HTMLDialogElement, translate: (label: Label)
     try {
       const manifest: SearchManifest = await fetchJson(manifestUrl, "no-cache");
       if (manifest.version !== searchManifestVersion) {
-        reload = true;
-        cancelSearch();
-        stopWorker();
-        setStatus("reload");
+        requireReload();
         return;
       }
       validateSearchManifest(manifest);
@@ -401,8 +411,11 @@ export function setupSearch(dialog: HTMLDialogElement, translate: (label: Label)
       workerFailed = false;
       handleInput();
     } catch {
-      loadFailed = true;
-      if (!previous) setStatus("error");
+      if (await hasNewArchive()) requireReload();
+      else {
+        loadFailed = true;
+        if (!previous) setStatus("error");
+      }
     } finally {
       loading = false;
       updateControls();
@@ -430,16 +443,22 @@ export function setupSearch(dialog: HTMLDialogElement, translate: (label: Label)
   previous.addEventListener("click", () => changePage(-1));
   next.addEventListener("click", () => changePage(1));
   retry.addEventListener("click", () => void refresh());
+  dialog.addEventListener("scroll", () => { if (dialog.open) scroll = dialog.scrollTop; }, { passive: true });
   dialog.addEventListener("close", () => {
-    cancelSearch();
-    composing = false;
+    if (composing) {
+      composing = false;
+      handleInput();
+    }
   });
   document.addEventListener("interface-language", renderStatus);
 
   return () => {
-    if (!dialog.open) dialog.showModal();
-    query.focus();
-    if (data) handleInput();
-    else if (!loadFailed) void refresh();
+    if (!dialog.open) {
+      const savedScroll = scroll;
+      dialog.showModal();
+      query.focus({ preventScroll: true });
+      dialog.scrollTop = savedScroll;
+    }
+    if (!data && !loadFailed) void refresh();
   };
 }

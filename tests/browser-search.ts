@@ -70,8 +70,8 @@ async function observeSearch(mixed: string): Promise<BrowserObservation> {
     const language = get<HTMLSelectElement>("#ui-language");
     if (mode === "live") {
       const requests = await audit(mode);
-      verify(!Object.keys(requests).some((file) => /^(search|list)\//.test(file)),
-        "The static archive page requested list or search data before opening search.");
+      verify(!Object.keys(requests).some((file) => file.startsWith("search/")),
+        "The archive requested search data before opening search.");
     }
     launch.click();
     await waitFor(() => state() === initial, `${mode} initial ${initial}`);
@@ -203,12 +203,12 @@ async function observeSearch(mixed: string): Promise<BrowserObservation> {
     await waitFor(() => ui.state() === (mode === "incompatible" ? "reload" : "complete") && ui.retry.hidden,
       `${mode} retry`);
     if (mode === "updates") {
-      verify(ui.links().join() === "/new-title.html,/new-body.html", "Retry mixed in old indexes or details.");
+      verify(ui.links().join() === "/#?c=chatgpt/new-title,/#?c=chatgpt/new-body", "Retry mixed in old indexes or details.");
       ui.dialog.close();
       await pause(20);
       ui.launch.click();
       await waitFor(() => ui.state() === "complete", "reopened updated results");
-      verify(ui.links().join() === "/new-title.html,/new-body.html", "Updated generation was lost on reopen.");
+      verify(ui.links().join() === "/#?c=chatgpt/new-title,/#?c=chatgpt/new-body", "Updated generation was lost on reopen.");
     } else if (mode !== "incompatible") {
       verify(!ui.code.disabled && ui.links().length >= 2, `${mode} did not restore full text.`);
     }
@@ -340,8 +340,8 @@ export async function checkBrowserSearch(config: SearchConfig, base: URL, output
     { ...empty, id: "new-title", title: [["dns", 1]] },
     { ...empty, id: "new-body", body: [["dns", 1]] },
   ], [
-    { id: "new-title", title: "DNS after publication", description: "", published: "2026-01-01", url: "/new-title.html" },
-    { id: "new-body", title: "Another new conversation", description: "", published: "2026-01-02", url: "/new-body.html" },
+    { id: "new-title", title: "DNS after publication", description: "", published: "2026-01-01", url: "/#?c=chatgpt/new-title" },
+    { id: "new-body", title: "Another new conversation", description: "", published: "2026-01-02", url: "/#?c=chatgpt/new-body" },
   ]);
   const scaleSearch = join(work, "scale-search");
   const display: DisplayDocument[] = [];
@@ -349,7 +349,7 @@ export async function checkBrowserSearch(config: SearchConfig, base: URL, output
   for (let i = 0; i < 10_000; i++) {
     const id = String(i);
     display.push({
-      id, title: `Benchmark conversation ${i}`, url: `/benchmark-${i}.html`,
+      id, title: `Benchmark conversation ${i}`, url: `/#?c=chatgpt/benchmark-${i}`,
       description: `Synthetic conversation ${i} for measuring loading and result rendering with a large search index.`,
       published: new Date(Date.UTC(2000, 0, i + 1)).toISOString(),
     });
@@ -413,7 +413,7 @@ export async function checkBrowserSearch(config: SearchConfig, base: URL, output
         const file = rest.join("/");
         if (!directory) return reply("text/html", html.replace(/<script type="module"/, '<script src="./setup.js"></script><script type="module"'));
         if (directory === "setup.js") return reply("text/javascript", `(${setUp})(${JSON.stringify(mode)});`);
-        if (!["assets", "search", "list"].includes(directory) || !/^(?:icu\/)?[\w.-]+$/.test(file)) {
+        if (!["assets", "search", "list"].includes(directory) || !/^(?:(?:icu|[a-f0-9]{16})\/)?[\w.-]+$/.test(file)) {
           response.writeHead(404).end();
           return;
         }

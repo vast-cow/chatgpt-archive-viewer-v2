@@ -1,24 +1,28 @@
 import { build } from "esbuild";
+import { createHash } from "node:crypto";
 import { copyFile, lstat, mkdir, mkdtemp, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { availableParallelism } from "node:os";
 import { fileURLToPath } from "node:url";
 import { render, search, site, siteBase } from "../../site.config.ts";
+import { bodyBucket, bodyDirectory, bucketCount, bucketPrefix, mappingDirectory } from "../archive/bodies.ts";
+import type { ConversationBody } from "../archive/bodies.ts";
 import { loadAttachments } from "../archive/attachments.ts";
 import { restoreChatGPT } from "../archive/chatgpt.ts";
 import { restoreCodex } from "../archive/codex.ts";
 import type { ListData, ListDocument } from "../archive/list.ts";
 import { openArchives, readRecords } from "../archive/manifest.ts";
+import { archiveUrl } from "../archive/route.ts";
 import { writeSearchManifest } from "../search/build.ts";
 import { findBrowsers } from "../search/browsers.ts";
 import { buildRuns, streamShards } from "../search/merge.ts";
 import { cleanSearchCache, segmentBatches } from "../search/segmentation.ts";
 import { searchKinds } from "../search/types.ts";
 import type { SearchDocument } from "../search/types.ts";
-import { layout, notFoundPage, sidebar } from "../templates/pages.ts";
+import { archiveShell } from "../templates/pages.ts";
 import { publishAttachments, resolveAttachments } from "./attachments.ts";
 import { headersFile, pagesHeaders } from "./cache-policy.ts";
-import { conversationPageId, conversationPath } from "./conversation.ts";
+import { conversationPageId } from "./conversation.ts";
 import type { RenderedConversation } from "./conversation.ts";
 import { writeConversationLists } from "./list.ts";
 import { mathFontPackage, queueMath } from "./math-cache.ts";
@@ -33,7 +37,7 @@ const base = siteBase();
 const args = process.argv.slice(2);
 const refreshRender = args.includes("--refresh-render-cache");
 
-async function writeAssets(directory: string, listData: ListData, signal: AbortSignal) {
+async function writeAssets(directory: string, listData: ListData, bodyMap: string[], revision: string, signal: AbortSignal) {
   const assets = join(directory, "assets");
   const icu = join(assets, "icu");
   const icuSource = fileURLToPath(new URL("../", import.meta.resolve("icu")));
@@ -50,6 +54,8 @@ async function writeAssets(directory: string, listData: ListData, signal: AbortS
         __ARCHIVE_CHATGPT_COUNT__: String(listData.counts.chatgpt),
         __ARCHIVE_CODEX_COUNT__: String(listData.counts.codex),
         __ARCHIVE_LIST_HASH__: JSON.stringify(listData.hash),
+        __ARCHIVE_BODY_MAP__: JSON.stringify(bodyMap.join(",")),
+        __ARCHIVE_DATA_REVISION__: JSON.stringify(revision),
       },
       outdir: assets, splitting: true, minify: true, logLevel: "warning", chunkNames: "[name]-[hash]",
     }),
@@ -110,6 +116,7 @@ async function outputBytes(directory: string, signal: AbortSignal): Promise<numb
 }
 
 const mib = (bytes: number) => (bytes / (1024 * 1024)).toFixed(1) + " MiB";
+const digest = (data: string) => createHash("sha256").update(data).digest("hex");
 
 await runBuildOperation("Build", async (signal) => {
   const start = performance.now();
@@ -145,7 +152,7 @@ await runBuildOperation("Build", async (signal) => {
   try {
     const staging = join(work, "site");
     await mkdir(staging);
-    for (const directory of ["chatgpt", "codex", "attachments", "assets"]) {
+    for (const directory of [bodyDirectory, mappingDirectory, "attachments", "assets"]) {
       signal.throwIfAborted();
       await mkdir(join(staging, directory));
     }
@@ -175,13 +182,14 @@ await runBuildOperation("Build", async (signal) => {
       searchBatch = [];
       batchBytes = 0;
     }
-    let htmlBytes = 0;
+    const mappings = Array.from({ length: bucketCount }, () => new Map<string, string>());
+    let bodyBytes = 0;
     let hits = 0;
     let regenerated = 0;
     let warnings = 0;
     let firstWarnings: { sequence: number; message: string }[] = [];
     let statusAt = 0;
-    async function writeConversationPage(
+    async function writeConversationBody(
       { meta }: Pick<RenderedConversation, "meta">, content: { html: string; hasMath: boolean; warnings: string[] }, sequence: number,
     ) {
       warnings += content.warnings.length;
@@ -189,10 +197,13 @@ await runBuildOperation("Build", async (signal) => {
         firstWarnings = firstWarnings.concat(content.warnings.slice(0, 10).map((message) => ({ sequence, message })))
           .sort((a, b) => a.sequence - b.sequence).slice(0, 10);
       }
-      const { id, title, source, url } = meta;
-      const html = layout(base, `${title} · ${site.title}`, sidebar(base, { current: id, source }), content.html, content.hasMath);
-      await save(url.slice(base.pathname.length), html);
-      htmlBytes += Buffer.byteLength(html);
+      const { id, title } = meta;
+      const body: ConversationBody = { id, title, hasMath: content.hasMath, html: content.html };
+      const json = JSON.stringify(body);
+      const hash = digest(json);
+      await save(`${bodyDirectory}/${hash}.json`, json);
+      mappings[bodyBucket(id)].set(id, hash);
+      bodyBytes += Buffer.byteLength(json);
     }
     type RenderContext = { percent: number; entry?: ReturnType<NonNullable<typeof cached>["entry"]> };
     async function* prepareConversations(): AsyncGenerator<RenderJob<RenderContext>> {
@@ -211,7 +222,7 @@ await runBuildOperation("Build", async (signal) => {
             records[index] = undefined;
             const id = conversationPageId(conversation);
             const occurrence = (occurrences.get(id) ?? 0) + 1;
-            if (!multiple && occurrence > 1) throw new Error(`Duplicate conversation URL ${conversationPath(id)}.`);
+            if (!multiple && occurrence > 1) throw new Error(`Duplicate conversation URL ${archiveUrl(base.pathname, { conversation: id })}.`);
             occurrences.set(id, occurrence);
             const pageId = occurrence === 1 ? id : `${id}~${occurrence}`;
             const started = performance.now();
@@ -241,7 +252,7 @@ await runBuildOperation("Build", async (signal) => {
       }
       const { html, meta, requests, insertions, warnings, search } = result;
       if (requests.length) await math.add({ html, meta, requests, insertions, warnings }, sequence);
-      else await writeConversationPage(result, { html, warnings, hasMath: false }, sequence);
+      else await writeConversationBody(result, { html, warnings, hasMath: false }, sequence);
       display.push(meta);
       const bytes = Buffer.byteLength(JSON.stringify(search));
       if (searchBatch.length >= 96 || batchBytes + bytes > 2 * 1024 * 1024) await flushSearchBatch();
@@ -256,7 +267,7 @@ await runBuildOperation("Build", async (signal) => {
     let mathPageWrites = 0;
     const mathResult = await math.finish(async (page, content, sequence) => {
       const started = performance.now();
-      await writeConversationPage(page, content, sequence);
+      await writeConversationBody(page, content, sequence);
       mathPageWrites += performance.now() - started;
     });
     if (mathResult.css) await writeMathAssets(staging, mathResult.css, signal);
@@ -264,7 +275,7 @@ await runBuildOperation("Build", async (signal) => {
     for (const { message } of firstWarnings) console.warn(message);
     if (warnings) console.log(`Rendered with ${warnings} Markdown or renderer warning(s). Unsupported content falls back to text.`);
     await flushSearchBatch();
-    console.log(`Rendered ${display.length.toLocaleString("en")} conversations (100.0% of input) · ${seconds()} s · ${mib(htmlBytes)} HTML`);
+    console.log(`Rendered ${display.length.toLocaleString("en")} conversations (100.0% of input) · ${seconds()} s · ${mib(bodyBytes)} body JSON`);
     console.log(`Conversation render cache: ${hits} hits, ${regenerated} regenerated.${mathResult.reused ? " Reused MathJax cache." : ""}`);
     const duration = (milliseconds: number) => `${(milliseconds / 1000).toFixed(2)} s`;
     console.log(`Rendering stage: ${duration(performance.now() - renderStarted)} elapsed · actual parallelism ${renderResult.parallelism} (${renderResult.workers} workers)`);
@@ -274,10 +285,15 @@ await runBuildOperation("Build", async (signal) => {
       .sort((a, b) => b.published.localeCompare(a.published));
     const codex = display.filter((doc) => doc.source === "codex");
     const ordered = [...chatgpt, ...codex];
-    const { data: listData, pages } = await writeConversationLists(staging, base, ordered,
+    const { data: listData, pages } = await writeConversationLists(staging, ordered,
       { chatgpt: chatgpt.length, codex: codex.length }, signal);
-    await writeAssets(staging, listData, signal);
-    await save("404.html", notFoundPage(base));
+    const bodyMap: string[] = [];
+    for (const [bucket, entries] of mappings.entries()) {
+      const json = JSON.stringify(Object.fromEntries([...entries].sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)));
+      const file = `${bucketPrefix(bucket)}-${digest(json)}.json`;
+      await save(`${mappingDirectory}/${file}`, json);
+      bodyMap.push(file);
+    }
 
     const segmentFiles: string[][] = searchInputs.map(() => []);
     console.log(`Segmenting ${display.length.toLocaleString("en")} conversations in ${searchInputs.length} work batches · ${seconds()} s`);
@@ -299,6 +315,9 @@ await runBuildOperation("Build", async (signal) => {
     const runs = await buildRuns(work, segmentFiles, new Map(ids.map((id, index) => [id, ids.length - 1 - index])), signal);
     const manifest = await writeSearchManifest(join(staging, "search"), ordered,
       (kind) => streamShards(searchDirectory, runs[kind], kind, signal), signal);
+    const revision = digest(JSON.stringify([listData.hash, bodyMap, manifest.generation]));
+    await writeAssets(staging, listData, bodyMap, revision, signal);
+    await save("index.html", archiveShell(base, site.title, revision));
     await save(headersFile, pagesHeaders(base.pathname));
     const bytes = await outputBytes(staging, signal);
     signal.throwIfAborted();
@@ -311,7 +330,7 @@ await runBuildOperation("Build", async (signal) => {
     signal.throwIfAborted();
     await math.clean();
     const peak = mib(process.resourceUsage().maxRSS * 1024);
-    console.log(`Built ${chatgpt.length} ChatGPT and ${codex.length} Codex conversations, plus ${pages} list pages, in ${seconds()} s.`);
+    console.log(`Built ${chatgpt.length} ChatGPT and ${codex.length} Codex conversations, plus ${pages} list batches, in ${seconds()} s.`);
     console.log(`Output: ${mib(bytes)} · peak Node RSS: ${peak} · search shards: ${searchKinds.map((kind) => `${manifest[kind].length} ${kind}`).join(", ")}.`);
   } finally {
     const previous = join(work, "previous");

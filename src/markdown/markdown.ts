@@ -124,7 +124,7 @@ function plainLinkText(node: Element) {
   return node.children.map((child) => child.type === "text" ? child.value : "").join("");
 }
 
-function prepareHtml(tree: HtmlRoot, scope: string, attachment?: LocalAttachment) {
+function prepareHtml(tree: HtmlRoot, scope: string, attachment?: LocalAttachment, permalink?: (anchor: string) => string) {
   function process(parent: HtmlRoot | Element) {
     for (let index = 0; index < parent.children.length; index++) {
       const node = parent.children[index];
@@ -133,11 +133,11 @@ function prepareHtml(tree: HtmlRoot, scope: string, attachment?: LocalAttachment
       if (node.tagName === "a" && typeof properties.href === "string") {
         const href = properties.href;
         const local = attachment?.(href);
+        const footnote = Object.hasOwn(properties, "dataFootnoteRef") || Object.hasOwn(properties, "dataFootnoteBackref");
         if (local) {
           properties.href = local.href;
           properties.download = local.name;
-        } else if (href.startsWith("#") && !href.startsWith(`#${scope}-`) &&
-            !Object.hasOwn(properties, "dataFootnoteRef") && !Object.hasOwn(properties, "dataFootnoteBackref")) {
+        } else if (href.startsWith("#") && !href.startsWith(`#${scope}-`) && !footnote) {
           properties.href = `#${scope}-heading-${href.slice(1)}`;
         } else if (!safeUrl(href)) {
           delete properties.href;
@@ -147,6 +147,14 @@ function prepareHtml(tree: HtmlRoot, scope: string, attachment?: LocalAttachment
             if (name && plainLinkText(node) !== name) node.children.push({ type: "text", value: ` (${name})` });
             node.children.push({ type: "text", value: " · " }, availability("fileUnavailable"));
           }
+        }
+        if (permalink && typeof properties.href === "string" && properties.href.startsWith("#")) {
+          const fragment = properties.href.slice(1);
+          let anchor = fragment;
+          if (!footnote) {
+            try { anchor = decodeURIComponent(fragment); } catch { /* Keep a literal percent escape. */ }
+          }
+          properties.href = permalink(anchor);
         }
       }
       if (node.tagName === "img") {
@@ -202,6 +210,7 @@ const wrap = (className: string, html: string) => `<div class="${className}">${h
 export async function renderMarkdown(
   markdown: ParsedMarkdown, renderers: Renderers, warn: (message: string) => void,
   deferMath: (request: Omit<MathRequest, "warningIndex">) => string, attachment?: LocalAttachment,
+  permalink?: (anchor: string) => string,
 ): Promise<string> {
   const { source: { id, filename }, tree } = markdown;
   const rendered = new Map<Nodes, string>();
@@ -259,7 +268,7 @@ export async function renderMarkdown(
         }),
       },
     })
-    .use(() => (root: HtmlRoot) => prepareHtml(root, id, attachment))
+    .use(() => (root: HtmlRoot) => prepareHtml(root, id, attachment, permalink))
     .use(rehypeStringify, { allowDangerousHtml: true });
   return processor.stringify(await processor.run(tree));
 }

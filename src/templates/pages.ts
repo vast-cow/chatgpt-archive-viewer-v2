@@ -1,12 +1,9 @@
-import { site } from "../../site.config.ts";
-import { listPath, listSources } from "../archive/list.ts";
-import type { ListDocument, ListSource } from "../archive/list.ts";
-import { english, messageCountLabel } from "../client/labels.ts";
+import { listSources } from "../archive/list.ts";
+import { archiveUrl } from "../archive/route.ts";
+import { english } from "../client/labels.ts";
 import { searchOrderLabels } from "../client/search-results.ts";
 import { escapeHtml as h } from "./html.ts";
-import { date, label, publicPath, sourceName } from "./shared.ts";
-
-export { publicPath } from "./shared.ts";
+import { label, publicPath, sourceName } from "./shared.ts";
 
 function searchDialog(base: URL) {
   const orders = Object.entries(searchOrderLabels).map(([value, key]) =>
@@ -33,7 +30,7 @@ function searchDialog(base: URL) {
 </dialog>`;
 }
 
-export function layout(base: URL, title: string, sidebar: string, content: string, hasMath = false) {
+export function archiveShell(base: URL, title: string, revision: string) {
   const path = (value: string) => h(publicPath(base, value));
   return `<!doctype html>
 <html lang="en">
@@ -43,15 +40,15 @@ export function layout(base: URL, title: string, sidebar: string, content: strin
 <meta name="robots" content="noindex, nofollow">
 <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'">
 <meta name="referrer" content="no-referrer">
+<meta name="archive-data-revision" content="${h(revision)}">
 <title>${h(title)}</title>
-<link rel="stylesheet" href="${path("/assets/site.css")}">${hasMath ? `
-<link rel="stylesheet" href="${path("/assets/mathjax.css")}">` : ""}
+<link rel="stylesheet" href="${path("/assets/site.css")}">
 <script type="module" src="${path("/assets/site.js")}"></script>
 </head>
 <body>
-<a class="skip-link" href="#main-content" data-i18n="skip">Skip to content</a>
+<a class="skip-link js-only" href="#main-content" data-i18n="skip">Skip to content</a>
 <header class="site-header"><div class="header-inner">
-  <a class="site-name" href="${path("/")}">${h(site.title)}</a>
+  <a class="site-name" href="${path("/")}">${h(title)}</a>
   <div class="header-actions js-only">
     <button type="button" id="sidebar-toggle" aria-controls="archive-sidebar" aria-expanded="false">${label("browse")}</button>
     <button type="button" id="search-open" data-i18n="search" aria-haspopup="dialog">Search</button>
@@ -65,7 +62,8 @@ export function layout(base: URL, title: string, sidebar: string, content: strin
     </select>
   </div>
 </div></header>
-<div class="archive-layout">${sidebar}<main id="main-content">${content}</main></div>
+<noscript><p class="archive-empty">${english.enableJavaScript}</p></noscript>
+<div class="archive-layout js-only">${sidebar(base)}<main id="main-content" tabindex="-1"></main></div>
 ${searchDialog(base)}
 <dialog id="diagram-dialog" class="diagram-dialog" aria-label="Zoom diagram" data-i18n-aria="zoomDiagram">
   <form method="dialog"><label>${label("zoomLevel")} <input type="range" min="100" max="350" step="25" value="100"></label><button type="submit" data-i18n="close">Close</button></form>
@@ -74,48 +72,13 @@ ${searchDialog(base)}
 </body></html>`;
 }
 
-function listEntry(document: ListDocument) {
-  return `<li class="conversation-entry"><a href="${h(document.url)}">
-    <strong${document.untitled ? ' data-i18n="untitled"' : ""}>${h(document.title)}</strong>
-    <span class="conversation-preview">${document.description ? h(document.description) : label("noOpening")}</span>
-    <span class="conversation-meta">${sourceName(document.source)} <span>·</span>
-      <span data-count="${document.messageCount}">${h(messageCountLabel(document.messageCount, (key) => english[key]))}</span>
-      <span>·</span> ${document.published ? date(document.published) : label("dateUnavailable")}</span></a></li>`;
-}
-
-export function sidebar(base: URL, options: {
-  source?: ListSource; entries?: ListDocument[]; page?: number; pages?: number; current?: string;
-} = {}) {
-  const { source = "all", entries, page = 1, pages = 1, current = "" } = options;
-  const empty = entries?.length === 0;
-  const href = (kind: ListSource, index = 1) => h(publicPath(base, listPath(kind, index)));
-  const tabs = listSources.map((kind) => `<a href="${href(kind)}" data-source="${kind}"${kind === source ? ' aria-current="page"' : ""}>
-    ${kind === "all" ? label("allSources") : sourceName(kind)}</a>`).join("");
-  const pagination = pages > 1 ? `<nav class="pagination" aria-label="Conversation pages" data-i18n-aria="pagination">
-    ${page > 1 ? `<a rel="prev" href="${href(source, page - 1)}">${label("previousPage")}</a>` : "<span></span>"}
-    <span class="page-count">${page} / ${pages}</span>
-    ${page < pages ? `<a rel="next" href="${href(source, page + 1)}">${label("nextPage")}</a>` : "<span></span>"}</nav>` : "";
-  return `<aside id="archive-sidebar" class="${entries ? "list-page" : "detail-sidebar"}"
-    data-source="${source}" data-page="${page}" data-current="${h(current)}">
+function sidebar(base: URL) {
+  const tabs = listSources.map((source) => `<a href="${h(archiveUrl(base.pathname, { source }))}" data-source="${source}">
+    ${source === "all" ? label("allSources") : sourceName(source)}</a>`).join("");
+  return `<aside id="archive-sidebar">
     <nav class="source-tabs" aria-label="Conversations" data-i18n-aria="browse">${tabs}</nav>
-    <p id="list-status" role="status"${empty ? ' data-i18n="emptyList"' : " hidden"}>${empty ? english.emptyList : ""}</p>
-    <ol id="conversation-list" class="conversation-list">${entries?.map(listEntry).join("") ?? ""}</ol>
-    <button type="button" id="load-more" class="js-only load-more" data-i18n="loadMore" hidden>${english.loadMore}</button>
-    ${pagination}
-    ${entries ? "" : `<a class="static-list-link" href="${href(source)}">${label("returnHome")}</a>`}
+    <p id="list-status" role="status" hidden></p>
+    <ol id="conversation-list" class="conversation-list"></ol>
+    <button type="button" id="load-more" class="load-more" data-i18n="loadMore" hidden>${english.loadMore}</button>
   </aside>`;
-}
-
-export function archiveListPage(base: URL, entries: ListDocument[], source: ListSource, page: number, pages: number) {
-  return layout(base, site.title, sidebar(base, { source, page, pages, entries }), `<div class="archive-empty">
-    <h1 data-i18n="browse">${english.browse}</h1>
-    <p data-i18n="${entries.length ? "openConversation" : "emptyList"}">${english[entries.length ? "openConversation" : "emptyList"]}</p></div>`);
-}
-
-export function notFoundPage(base: URL) {
-  return layout(base, `404 · ${site.title}`, sidebar(base), `<section class="archive-empty">
-    <h1 data-i18n="notFound">${english.notFound}</h1>
-    <p data-i18n="notFoundDetail">${english.notFoundDetail}</p>
-    <a href="${h(publicPath(base))}" data-i18n="returnHome">${english.returnHome}</a>
-  </section>`);
 }

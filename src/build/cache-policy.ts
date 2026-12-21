@@ -1,4 +1,5 @@
 import { searchKinds } from "../search/types.ts";
+import { bodyDirectory, mappingDirectory } from "../archive/bodies.ts";
 
 export const headersFile = "_headers";
 export const revalidate = "private, no-cache";
@@ -17,6 +18,11 @@ export const attachmentPath = new RegExp(`^${attachmentStem}\\.(?:${[...imageExt
 // Pages patterns cover the generated filenames. Preview also checks the hash format
 // so it can safely serve other files from existing builds.
 const rules = [
+  {
+    patterns: [`${bodyDirectory}/:hash.json`, `${mappingDirectory}/:bucket-:hash.json`],
+    match: new RegExp(`^(?:${bodyDirectory}/|${mappingDirectory}/[a-f0-9]{2}-)[a-f0-9]{64}\\.json$`),
+    cacheControl: oneYear,
+  },
   {
     patterns: ["list/:generation/:first-:last.json"],
     match: /^list\/[a-f0-9]{16}\/[1-9]\d*-[1-9]\d*\.json$/,

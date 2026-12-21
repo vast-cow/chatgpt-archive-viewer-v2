@@ -22,8 +22,3 @@ export function listRange(counts: ListCounts, source: ListSource, page: number) 
   const end = Math.min(start + pageSize - 1, last);
   return { start, end, file: `${start}-${end}.json` };
 }
-
-export function listPath(source: ListSource, page = 1) {
-  if (source === "all" && page === 1) return "/";
-  return `/list/${source}-${page}.html`;
-}

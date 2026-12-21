@@ -94,8 +94,12 @@ test("build and preview apply the browser cache policy", { timeout: 60_000 }, as
   const image = attachments.find((file) => file.endsWith(".png"));
   const binary = attachments.find((file) => file.endsWith(".bin"));
   assert.ok(searchFiles.length && chunks.length && font && image && binary);
+  const [body] = await readdir(join(output, "bodies"));
+  const maps = await readdir(join(output, "body-map"));
+  assert.equal(maps.length, 256);
   const files = {
-    "": revalidate, "index.html": revalidate, "list/chatgpt-1.html": revalidate,
+    "": revalidate, "index.html": revalidate,
+    [`bodies/${body}`]: year, [`body-map/${maps[0]}`]: year,
     "assets/site.css": revalidate, "assets/site.js": revalidate, "assets/search-worker.js": revalidate,
     "search/manifest.json": revalidate, "assets/icu/tokenize.js": day, "assets/icu/icu_capi.wasm": day,
     "assets/icu/LICENSE.txt": day, [`assets/fonts/${font}`]: day, [`list/${listHash}/1-1.json`]: year,
@@ -177,7 +181,7 @@ test("build and preview apply the browser cache policy", { timeout: 60_000 }, as
     assert.equal(existing.status, 304);
     assert.equal(existing.headers["cache-control"], "no-store");
 
-    for (const file of ["_headers", "/%5fheaders", "search/title-0000000000000000.json", `attachments/${"0".repeat(64)}.png`]) {
+    for (const file of ["_headers", "/%5fheaders", "404.html", "chatgpt/cache.html", "list/chatgpt-1.html", "search/title-0000000000000000.json", `attachments/${"0".repeat(64)}.png`]) {
       const result = await previewRequest(file, { headers: { "If-None-Match": "*" } });
       assert.equal(result.status, 404, file);
       assert.equal(result.headers["cache-control"], revalidate, file);

@@ -5,7 +5,7 @@ import type { RenderedConversation } from "./conversation.ts";
 
 const format = 1;
 const implementation = [
-  "src/archive/types.ts", "src/build/conversation.ts", "src/markdown/markdown.ts",
+  "src/archive/types.ts", "src/archive/route.ts", "src/build/conversation.ts", "src/markdown/markdown.ts",
   "src/markdown/math-fragments.ts", "src/markdown/renderers.ts", "src/markdown/syntax.ts",
   "src/client/labels.ts", "src/templates/html.ts", "src/templates/shared.ts",
   "package-lock.json",

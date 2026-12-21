@@ -6,9 +6,26 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { TestContext } from "node:test";
 import { parse } from "yaml";
+import { bodyBucket, bodyDirectory, bucketPrefix, mappingDirectory } from "../src/archive/bodies.ts";
+import type { ConversationBody } from "../src/archive/bodies.ts";
 import type { SearchConfig } from "../src/search/browsers.ts";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
+
+export async function bodyHash(output: string, id: string): Promise<string> {
+  const directory = join(output, mappingDirectory);
+  const prefix = bucketPrefix(bodyBucket(id)) + "-";
+  const file = (await readdir(directory)).find((name) => name.startsWith(prefix));
+  if (file) {
+    const mapping = JSON.parse(await readFile(join(directory, file), "utf8"));
+    if (Object.hasOwn(mapping, id)) return mapping[id];
+  }
+  throw new Error(`Missing built conversation ${id}`);
+}
+
+export async function readBody(output: string, id: string): Promise<ConversationBody> {
+  return JSON.parse(await readFile(join(output, bodyDirectory, (await bodyHash(output, id)) + ".json"), "utf8"));
+}
 
 export function chatRecord(id: string, title: string, userText: string, answer?: string, timestamp = 1767225600) {
   const user = { parent: null, message: { author: { role: "user" }, content: { content_type: "text", parts: [userText] } } };

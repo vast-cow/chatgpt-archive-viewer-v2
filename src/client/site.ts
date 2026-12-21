@@ -1,5 +1,4 @@
-import { setupSidebar } from "./sidebar.ts";
-import { setupBranches } from "./branches.ts";
+import { setupArchive } from "./archive.ts";
 import { english, japanese, messageCountLabel } from "./labels.ts";
 import type { Label } from "./labels.ts";
 
@@ -18,25 +17,29 @@ function readLanguage() {
 
 let labels = english;
 const translate = (key: Label) => labels[key];
-function setLanguage(value: string) {
-  language.value = value;
-  labels = value === "ja" ? japanese : english;
-  document.documentElement.lang = value;
-  for (const element of document.querySelectorAll<HTMLElement>("[data-i18n]")) {
+function localize(root: ParentNode) {
+  for (const element of root.querySelectorAll<HTMLElement>("[data-i18n]")) {
     element.textContent = translate(element.dataset.i18n as Label);
   }
-  for (const element of document.querySelectorAll<HTMLElement>("#conversation-list [data-count]")) {
+  for (const element of root.querySelectorAll<HTMLElement>("[data-count]")) {
     element.textContent = messageCountLabel(Number(element.dataset.count), translate);
   }
-  for (const element of document.querySelectorAll<HTMLElement>("[data-i18n-aria]")) {
+  for (const element of root.querySelectorAll<HTMLElement>("[data-i18n-aria]")) {
     const text = translate(element.dataset.i18nAria as Label);
     const reference = element.dataset.i18nReference;
     element.setAttribute("aria-label", reference ? text.replace("{reference}", reference) : text);
   }
-  for (const option of document.querySelectorAll<HTMLOptionElement>("[data-alternate]")) {
+  for (const option of root.querySelectorAll<HTMLOptionElement>("[data-alternate]")) {
     const suffix = option.textContent.split(" · ").slice(1).join(" · ");
     option.textContent = `${translate("alternatePath")} ${option.dataset.alternate}${suffix ? " · " + suffix : ""}`;
   }
+}
+
+function setLanguage(value: string) {
+  language.value = value;
+  labels = value === "ja" ? japanese : english;
+  document.documentElement.lang = value;
+  localize(document);
   document.dispatchEvent(new Event("interface-language"));
 }
 
@@ -145,5 +148,4 @@ theme.addEventListener("change", () => {
 });
 
 document.documentElement.classList.add("js");
-setupBranches();
-setupSidebar(translate);
+setupArchive(translate, localize);
