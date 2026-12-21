@@ -1,11 +1,15 @@
 import type { MarkdownFragments } from "../markdown/markdown.ts";
 import type { Reference } from "../archive/types.ts";
 import { escapeHtml as h } from "../templates/html.ts";
+import { english } from "../client/labels.ts";
 import { label } from "../templates/shared.ts";
 import type { Attributes, RichNode, RichTag, LegacyToken } from "./parser.ts";
 import { parseRich, richCandidate } from "./parser.ts";
 import { literal } from "./values.ts";
 import { layoutBlock, layoutElement, layoutIcon, layoutInlineChildren, layoutStyle, layoutTags } from "./layout.ts";
+import { renderChart } from "./chart.ts";
+import { svgAttributes, svgTags } from "./svg.ts";
+import { attributesOf, materialize, structure } from "./template.ts";
 import { webUrl } from "./references.ts";
 
 export interface RenderedRich {
@@ -19,6 +23,7 @@ export interface RenderedRich {
 export interface RichContext {
   markdown: (source: string, scope: string, fragments?: MarkdownFragments) => Promise<RenderedRich>;
   code: (source: string, language: string) => Promise<string>;
+  math: (source: string, display: boolean) => string;
   protectedRanges: (source: string) => { start: number; end: number }[];
   references: Reference[];
   permalink: (anchor: string) => string;
@@ -28,7 +33,7 @@ export interface RichContext {
 
 const empty = { html: "", text: "", headings: "", code: "" };
 
-function display(value: unknown): string {
+export function display(value: unknown): string {
   return typeof value === "string" || typeof value === "number" ? String(value) : "";
 }
 
@@ -96,12 +101,32 @@ function citations(node: RichTag | LegacyToken, ctx: RichContext) {
 }
 
 const isBlock = (node: Exclude<RichNode, { type: "text" }>) =>
-  node.type === "tag" && (node.name === "CodeBlock" || node.name === "WritingBlock" || layoutBlock(node.name));
+  node.type === "tag" && (["CodeBlock", "WritingBlock", "svg", "Chart"].includes(node.name) ||
+    layoutBlock(node.name) || node.name === "math" && attributesOf(node).display === true);
+
+function renderSvg(node: RichTag, scope: string) {
+  const text: string[] = [];
+  function child(current: RichNode, readable: boolean): string {
+    if (current.type === "text" || current.type === "expression") {
+      const value = current.type === "text" ? current.value : display(current.result);
+      if (readable && value.trim()) text.push(value.trim());
+      return h(value);
+    }
+    if (current.type !== "tag" || current.incomplete || !svgTags.has(current.name)) return "";
+    const { name } = current;
+    const attrs = svgAttributes(attributesOf(current), scope);
+    const root = current === node ? ' class="rich-svg" xmlns="http://www.w3.org/2000/svg" role="img"' : "";
+    return `<${name}${root}${attrs}>${current.children.map((item) =>
+      child(item, readable || ["title", "desc", "text", "tspan"].includes(name))).join("")}</${name}>`;
+  }
+  return { ...empty, html: child(node, false), text: text.join(" ") };
+}
 
 export async function renderRich(source: string, ctx: RichContext): Promise<RenderedRich> {
   if (!richCandidate.test(source)) return ctx.markdown(source, ctx.scope);
-  const nodes = parseRich(source, ctx.protectedRanges(source));
-  if (nodes.every((node) => node.type === "text")) return ctx.markdown(source, ctx.scope);
+  const parsed = parseRich(source, ctx.protectedRanges(source));
+  if (!parsed.some((node) => node.type === "tag" || node.type === "token")) return ctx.markdown(source, ctx.scope);
+  const nodes = materialize(structure(parsed));
   let prefix = "archiverichplaceholder";
   while (source.includes(prefix)) prefix += "x";
   let serial = 0;
@@ -137,7 +162,11 @@ export async function renderRich(source: string, ctx: RichContext): Promise<Rend
     };
   }
 
-  async function renderNode(node: RichTag | LegacyToken, scope: string, parent?: string): Promise<RenderedRich> {
+  async function renderNode(node: Exclude<RichNode, { type: "text" }>, scope: string, parent?: string): Promise<RenderedRich> {
+    if (node.type === "expression") {
+      const text = display(node.result);
+      return { ...empty, text, html: node.failed ? sourceDetails(node.source, true) : h(text) };
+    }
     if (node.type === "token") {
       if (["cite", "filecite"].includes(node.name)) return { ...empty, html: citations(node, ctx) };
       const text = legacyLabel(node);
@@ -152,9 +181,21 @@ export async function renderRich(source: string, ctx: RichContext): Promise<Rend
         .join("").replace(/^\r?\n|\r?\n[ \t]*$/g, "");
       return { ...empty, code: source, html: await ctx.code(source, attribute(a, "language")) };
     }
+    if (node.name === "svg") return renderSvg(node, scope);
+    if (node.name === "Chart") {
+      const attributes = attributesOf(node);
+      const chart = renderChart(attributes.content ?? attributes, { data: english.chartData, chart: english.chart });
+      return chart ? { ...empty, ...chart } : { ...empty, html: sourceDetails(node.source) };
+    }
+    if (node.name === "math") {
+      const attributes = attributesOf(node);
+      const value = display(attributes.value ?? attributes.tex) || node.children.map((child) =>
+        child.type === "text" ? child.value : child.type === "expression" ? display(child.result) : "").join("").trim();
+      return { ...empty, html: value ? ctx.math(value, attributes.display === true) : sourceDetails(node.source, true) };
+    }
     if (layoutTags.has(node.name)) {
       const name = node.name;
-      const attributes = Object.fromEntries(Object.entries(a).map(([key, value]) => [key, literal(value)]));
+      const attributes = attributesOf(node);
       const { element, wrap } = layoutElement(name, attributes, parent);
       const style = layoutStyle(name, attributes);
       const attrs = ` class="rich-${name}"${style ? ` style="${h(style)}"` : ""}`;

@@ -122,6 +122,7 @@ export async function renderConversation(
       ? await renderRich(message.markdown, {
         scope: id, markdown, protectedRanges: markdownCodeRanges, references: message.references ?? [], permalink,
         attachment: localAttachment,
+        math: (source, display) => deferMath({ source, display, location: permalink(id), fallback: `<code>${h(source)}</code>` }),
         code: async (source, language) => `<div class="code-block"><button type="button" class="js-only copy-code" data-i18n="copyCode">${english.copyCode}</button>${
           await renderers.code(source, language).catch(() => `<pre><code>${h(source)}</code></pre>`)
         }</div>`,

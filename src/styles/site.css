@@ -401,3 +401,34 @@ dialog::backdrop { background: var(--backdrop); }
   .rich-grid { grid-template-columns: minmax(0, 1fr) !important; }
   .rich-grid-item { grid-column: auto !important; }
 }
+
+.rich-svg, .rich-chart-graphic {
+  display: block;
+  max-width: 100%;
+  height: auto;
+}
+
+.rich-chart { margin: 1rem 0; min-width: 0; }
+.rich-chart-graphic { width: 100%; }
+.rich-chart-graphic text { fill: currentColor; font: 12px system-ui, sans-serif; }
+.rich-chart-gridline { stroke: var(--line); }
+.rich-chart-axis { stroke: var(--muted); }
+.rich-chart-annotation { stroke: var(--muted); stroke-dasharray: 4 4; }
+.rich-chart-slice { stroke: var(--surface); }
+.rich-chart-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: .4rem .85rem;
+  list-style: none;
+  padding: 0;
+  margin-block: .4rem;
+  font-size: .85em;
+}
+
+.rich-chart-swatch {
+  display: inline-block;
+  width: .7em;
+  height: .7em;
+  margin-inline-end: .3em;
+  border-radius: 2px;
+}

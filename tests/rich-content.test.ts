@@ -108,3 +108,50 @@ test("recovers readable content below an unfinished nested layout", async () => 
   assert.match(result.html, /Remaining Markdown <strong>inside<\/strong>/);
   assert.match(result.html, /data-i18n="richSource"/);
 });
+
+test("evaluates static templates, SVG gradients, math and data-backed charts", async () => {
+  const result = await renderRichFixture([
+    "{@body const width = 100; const vals = [{size: 20, name: 'Small'}, {size: 90, name: 'Large'}]}",
+    '<card><title>Size comparison</title>',
+    '<svg viewBox="0 0 100 90" width="100%">',
+    '<defs><linearGradient id="fill"><stop offset="0%" stopColor="red"/><stop offset="100%" stopColor="blue"/></linearGradient></defs>',
+    '{#each vals as entry,i}<rect x={i * 10} y={i * 12} width={entry.size / width * 90} height={10} fill="url(#fill)" onclick="alert(1)"/>',
+    '<text x={i * 10} y={20}>{`${entry.name} ${i + 1}`}</text>{/each}</svg>',
+    '{#if width >= 50 && vals.length === 2}<text>Wide</text>{:else}<text>Hidden wide fallback</text>{/if}',
+    '{#if false}<text>Hidden disabled</text>{:else}<text>{width > 99 ? "Chosen" : "Other"}</text>{/if}',
+    '<box width={`${vals[0].size / width * 100}%`} background={vals[0].size > 10 ? "#0369a1" : "#aaa"} />',
+    '<math display value={String.raw`\\frac{1}{2}`}/>',
+    '<Chart content={{chartType:"line", meta:{title:"Trend", description:"Measured values"}, xKey:"period", xAxisLabel:"Period", yAxisLabel:"Count", series:[{dataKey:"n",label:"Cases",valueSuffix:" units"}], data:[{period:"First",n:3},{period:"Second",n:6}], annotations:[{y:4,label:"Target"}]}}/>',
+    '<Chart content={{chartType:"bar", layout:"horizontal", xKey:"category", data:[{category:"Left",n:3},{category:"Right",n:5}]}}/>',
+    '<Chart content={{chartType:"pie", nameKey:"category", valueKey:"n", data:[{category:"One",n:3},{category:"Two",n:5}]}}/>',
+    '</card>',
+  ].join("\n"));
+  assert.match(result.html, /<svg class="rich-svg"[^>]*viewBox="0 0 100 90"/);
+  assert.match(result.html, /<linearGradient id="message-assistant-rich-[^"]+-fill">/);
+  assert.match(result.html, /<rect x="10" y="12" width="81" height="10" fill="url\(#message-assistant-rich-[^"]+-fill\)">/);
+  assert.doesNotMatch(result.html, /<rect[^>]*onclick/);
+  assert.match(result.html, /<text x="10" y="20">Large 2<\/text>/);
+  assert.match(result.html, /width:20%/);
+  assert.match(result.html, /background-color:#0369a1/);
+  assert.equal(result.requests[0]?.source, "\\frac{1}{2}");
+  assert.match(result.html, /rich-chart-annotation[^>]*>[\s\S]*Target<\/text>/);
+  assert.equal((result.html.match(/<figure class="rich-chart"/g) ?? []).length, 3);
+  assert.match(result.html, /<td>6 units<\/td>/);
+  assert.match(result.search.body, /Small 1 Large 2[\s\S]*Wide[\s\S]*Chosen[\s\S]*Measured values/);
+  assert.doesNotMatch(result.search.body, /Hidden|#each|const width|dataKey/);
+});
+
+test("rejects unsupported static execution and preserves recoverable content", async () => {
+  const result = await renderRichFixture([
+    '{@body const unsafe = globalThis.process}',
+    '<box><text>{[].constructor.constructor("return 77")()}</text>',
+    '{#each missing as entry}<text>Fallback label</text>{/each}',
+    '<svg viewBox="0 0 20 20"><use href="https://example.test/unsafe.svg#id"/><rect style="fill:url(https://example.test/unsafe); stroke: blue"/></svg>',
+    '<Chart content={{chartType:"unknown", data:[]}}/>',
+    '</box>',
+  ].join("\n"));
+  assert.match(result.html, /Fallback label/);
+  assert.match(result.html, /<use><\/use><rect style="stroke:blue">/);
+  assert.match(result.html, /data-i18n="richUnavailable"/);
+  assert.doesNotMatch(result.search.body, /globalThis|constructor|chartType/);
+});

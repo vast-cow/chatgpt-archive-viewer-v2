@@ -7,3 +7,7 @@ Citations use reference identifiers or explicit marker ranges from the export. S
 Writing blocks have their own Markdown region. Code blocks use the same highlighting, copy control, and optional full-text code search as fenced code. Search indexes visible link and writing labels and omits reference identifiers and widget payloads.
 
 Cards, boxes, rows, columns, grids, lists, and tables can contain other components or Markdown. Layout values accept quoted text, numbers, booleans, and literal objects. Semantic colors follow the viewer theme, and grids stack at narrow viewport widths.
+
+The build renders charts and SVG from saved data. Charts include an expandable data table. SVG attributes and references are scoped to each drawing. Inline and display math use the viewer's MathJax pipeline.
+
+The build-time expression grammar accepts literal values, local declarations, property reads, selected numeric and string operations, conditions, repetitions, and template literals. Expressions outside that grammar leave a readable fallback and the original text available for inspection.

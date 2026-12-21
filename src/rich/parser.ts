@@ -1,8 +1,18 @@
+import { svgTags } from "./svg.ts";
 import { layoutTags } from "./layout.ts";
 
 export type Attribute = string | true | { expression: string };
 export type Attributes = Record<string, Attribute>;
-export type RichNode = { type: "text"; value: string } | RichTag | LegacyToken;
+export type RichNode = { type: "text"; value: string } | RichTag | LegacyToken | RichExpression;
+export interface RichExpression {
+  type: "expression";
+  name: "value" | "body" | "each" | "if" | "else" | "/if" | "/each";
+  expression: string;
+  failed?: boolean;
+  result?: unknown;
+  source: string;
+  start: number;
+}
 export interface RichTag {
   type: "tag";
   name: string;
@@ -11,6 +21,7 @@ export interface RichTag {
   source: string;
   start: number;
   incomplete?: boolean;
+  resolved?: Record<string, unknown>;
 }
 export interface LegacyToken {
   type: "token";
@@ -22,8 +33,8 @@ export interface LegacyToken {
 
 const inlineTags = new Set(["Cite", "FileCite", "Link", "Entity", "FollowUp"]);
 const rawTags = new Set(["CodeBlock"]);
-const tags = new Set([...inlineTags, ...rawTags, ...layoutTags, "WritingBlock"]);
-export const richCandidate = /[<]/;
+const tags = new Set([...inlineTags, ...rawTags, ...layoutTags, "WritingBlock", "math", "Chart"]);
+export const richCandidate = /[<]|\{@body\b/;
 
 function quotedEnd(source: string, start: number): number {
   const quote = source[start];
@@ -60,9 +71,9 @@ function matchAt(pattern: RegExp, source: string, start: number) {
   return pattern.exec(source)?.[0];
 }
 
-function openingTag(source: string, start: number) {
+function openingTag(source: string, start: number, svg: boolean) {
   const name = matchAt(namePattern, source, start + 1);
-  if (!name || !tags.has(name) || !/[\s/>]/.test(source[start + 1 + name.length] ?? "")) return;
+  if (!name || !(tags.has(name) || (svg ? svgTags.has(name) : name === "svg")) || !/[\s/>]/.test(source[start + 1 + name.length] ?? "")) return;
   const attributes: Attributes = Object.create(null);
   let i = start + name.length + 1;
   for (;;) {
@@ -145,7 +156,7 @@ export function parseRich(source: string, protectedRanges: { start: number; end:
       continue;
     }
     if (source[i] === "\\") {
-      if (source[i + 1] === "<" || source[i + 1] === "" || source[i + 1] === "\\") i++;
+      if (["<", "", "\\", "{"].includes(source[i + 1])) i++;
       continue;
     }
     if (source[i] === "`" && stack.length) {
@@ -162,10 +173,25 @@ export function parseRich(source: string, protectedRanges: { start: number; end:
       i = cursor - 1;
       continue;
     }
+    if (source[i] === "{") {
+      const command = /^(?:@body|#each|#if|:else|\/if|\/each)(?=\s|})/.exec(source.slice(i + 1))?.[0];
+      if (command || stack.some(({ tag }) => layoutTags.has(tag.name) || tag.name === "svg")) {
+        const end = expressionEnd(source, i);
+        if (end > i) {
+          const name = (command?.replace(/^[@#:]/, "") ?? "value") as RichExpression["name"];
+          flush(i);
+          nodes.push({ type: "expression", name, expression: source.slice(i + 1 + (command?.length ?? 0), end - 1).trim(),
+            source: source.slice(i, end), start: i });
+          cursor = end;
+          i = end - 1;
+          continue;
+        }
+      }
+    }
     if (source[i] !== "<") continue;
     closing.lastIndex = i;
     const end = closing.exec(source);
-    if (end && tags.has(end[1])) {
+    if (end) {
       const index = stack.findLastIndex(({ tag }) => tag.name === end[1]);
       if (index < 0) continue;
       flush(i);
@@ -177,7 +203,7 @@ export function parseRich(source: string, protectedRanges: { start: number; end:
       i = cursor - 1;
       continue;
     }
-    const open = openingTag(source, i);
+    const open = openingTag(source, i, stack.some(({ tag }) => tag.name === "svg"));
     if (!open || stack.length >= 64) continue;
     flush(i);
     const tag: RichTag = { type: "tag", name: open.name, attributes: open.attributes, children: [],
@@ -191,7 +217,7 @@ export function parseRich(source: string, protectedRanges: { start: number; end:
         cursor = stop + open.name.length + 3;
         tag.source = source.slice(i, cursor);
       } else tag.incomplete = true;
-    } else if (!open.selfClosing && !["Cite", "FileCite", "FollowUp", "divider", "spacer", "icon"].includes(open.name)) {
+    } else if (!open.selfClosing && !["Cite", "FileCite", "FollowUp", "divider", "spacer", "icon", "Chart"].includes(open.name)) {
       stack.push({ tag, parent: nodes, openingEnd: open.end });
       nodes = tag.children;
     }
