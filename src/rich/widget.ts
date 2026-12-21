@@ -1,8 +1,12 @@
 import { define, evaluate } from "./expression.ts";
-import type { Attribute } from "./parser.ts";
-import type { TemplateNode, TemplateTag } from "./template.ts";
+import type { RootContent } from "mdast";
+import type { Attribute } from "./markup.ts";
+import type { ChatExpression, ChatTag } from "./syntax.ts";
+import { webUrl } from "./references.ts";
 import { eachPattern } from "./template.ts";
 
+import { layoutInlineChildren } from "./layout.ts";
+import { svgTags } from "./svg.ts";
 import { controlTags } from "./widget-tags.ts";
 
 export type WidgetNode =
@@ -28,21 +32,17 @@ export type WidgetNotice =
   | { type: "error"; value: string }
   | { type: "copy" | "review" | "url" | "reference"; value: string };
 
-type Plan = { nodes: TemplateNode[]; definitions: number[] };
+export type WidgetPlan = { node: ChatTag; definitions: ChatExpression[] };
 
-function isDynamic(node: TemplateNode, scope: Map<string, unknown>): boolean {
+function isDynamic(node: RootContent, scope: Map<string, unknown>): boolean {
   switch (node.type) {
-    case "text":
-    case "token":
-      return false;
-    case "expression":
-      if (node.failed) return false;
+    case "chatExpression":
       try {
-        if (node.name === "body") define(node.expression, scope);
-        else if (node.name === "value") evaluate(node.expression, scope);
+        if (node.name === "body") define(node.value, scope);
+        else evaluate(node.value, scope);
         return false;
       } catch { return true; }
-    case "tag": {
+    case "chatTag": {
       if (node.incomplete) return false;
       if (controlTags.has(node.name) || ["AppBlock", "script"].includes(node.name)) return true;
       for (const [key, value] of Object.entries(node.attributes)) {
@@ -52,106 +52,118 @@ function isDynamic(node: TemplateNode, scope: Map<string, unknown>): boolean {
       }
       return node.children.some((child) => isDynamic(child, scope));
     }
-    case "if":
-    case "each":
-      if (node.directive.failed) return false;
+    case "chatControl":
+      if (node.incomplete) return false;
       try {
-        if (node.type === "if") {
-          evaluate(node.directive.expression, scope);
+        if (node.name === "if") {
+          evaluate(node.value, scope);
           return [...node.children, ...node.fallback].some((child) => isDynamic(child, new Map(scope)));
         }
-        const binding = eachPattern(node.directive.expression);
+        const binding = eachPattern(node.value);
         const values = binding && evaluate(binding.expression, scope);
         if (!binding || !Array.isArray(values)) return true;
         const next = new Map(scope).set(binding.name, values[0]);
         if (binding.index) next.set(binding.index, 0);
         return values.length > 0 && node.children.some((child) => isDynamic(child, next));
       } catch { return true; }
+    default:
+      return "children" in node && node.children.some((child) => isDynamic(child, scope));
   }
 }
 
-export function planWidgets(nodes: TemplateNode[]) {
-  const widgets = new Map<number, Plan>();
-  let definitions: Extract<TemplateNode, { type: "expression" }>[] = [];
-  const scope = new Map<string, unknown>();
-  for (const node of nodes) {
-    if (node.type === "expression" && node.name === "body") {
-      definitions.push(node);
-      isDynamic(node, scope);
-    } else if (node.type === "tag") {
-      if (!node.incomplete && (definitions.some((item) => isDynamic(item, new Map(scope))) ||
-          isDynamic(node, new Map(scope)))) {
-        widgets.set(node.start, { nodes: [...definitions, node], definitions: definitions.map((item) => item.start) });
+export function planWidgets(nodes: RootContent[]) {
+  const widgets = new Map<ChatTag, WidgetPlan>();
+  const consumed = new Set<ChatExpression>();
+  function scan(children: RootContent[]) {
+    let definitions: ChatExpression[] = [];
+    const scope = new Map<string, unknown>();
+    for (const node of children) {
+      if (node.type === "chatExpression" && node.name === "body") {
+        definitions.push(node);
+        isDynamic(node, scope);
+      } else if (node.type === "chatTag") {
+        if (!node.incomplete && (definitions.some((item) => isDynamic(item, new Map(scope))) ||
+            isDynamic(node, new Map(scope)))) {
+          widgets.set(node, { node, definitions });
+          definitions.forEach((definition) => consumed.add(definition));
+        }
+        definitions = [];
+      } else if (node.type === "paragraph" && node.children.every((child) =>
+        child.type === "chatTag" || child.type === "chatExpression" && child.name === "body" ||
+        child.type === "text" && !child.value.trim())) {
+        scan(node.children);
+      } else {
+        if ("children" in node && node.type !== "chatControl") scan(node.children);
+        if (node.type !== "text" || node.value.trim()) {
+          definitions = [];
+          scope.clear();
+        }
       }
-      definitions = [];
-    } else if (node.type !== "text" || node.value.trim()) {
-      definitions = [];
-      scope.clear();
     }
   }
-  return widgets;
+  scan(nodes);
+  return { widgets, consumed };
 }
 
-const raw = (tag: TemplateTag) => tag.children.map((child) =>
-  child.type === "text" ? child.value : "source" in child ? child.source : "").join("");
+const markdownElements = {
+  paragraph: "p", emphasis: "em", strong: "strong", delete: "del", blockquote: "blockquote",
+  listItem: "li", table: "table", tableRow: "tr", tableCell: "td", link: "a",
+} as const;
 
 export async function widgetProgram(
-  nodes: TemplateNode[],
-  fragment: (source: string, inline: boolean) => Promise<string | undefined>,
+  plan: WidgetPlan, fragment: (node: RootContent) => Promise<string>,
 ): Promise<WidgetProgram> {
   const fragments: string[] = [];
-  async function visit(children: TemplateNode[], parent = ""): Promise<WidgetNode[]> {
+  async function staticNode(node: RootContent): Promise<WidgetNode> {
+    return { kind: "text", value: "", fragment: fragments.push(await fragment(node)) - 1 };
+  }
+  async function visit(children: RootContent[], inline = false): Promise<WidgetNode[]> {
     const result: WidgetNode[] = [];
-    for (const child of children) {
-      switch (child.type) {
-        case "text": {
-          const value = child.value;
-          if (!value) break;
-          const html = /[`*_>\\\n]|^#{1,6}\s/.test(value) && value.trim() &&
-            !["svg", "option", "textarea", "textPath", "tspan"].includes(parent) ? await fragment(value,
-            !["card", "box", "row", "col", "grid", "grid-item", "WritingBlock", "form"].includes(parent)) : undefined;
-          result.push(html ? { kind: "text", value, fragment: fragments.push(html) - 1 } : { kind: "text", value });
+    for (const node of children) {
+      switch (node.type) {
+        case "text":
+          result.push({ kind: "text", value: node.value });
           break;
-        }
-        case "token": {
-          const html = await fragment(child.source, true);
-          if (html) result.push({ kind: "text", value: "", fragment: fragments.push(html) - 1 });
+        case "chatExpression":
+          result.push({ kind: node.name === "body" ? "statement" : "value", code: node.value });
           break;
-        }
-        case "expression":
-          if (child.name === "body" || child.name === "value") {
-            result.push({ kind: child.name === "body" ? "statement" : "value", code: child.expression });
-          }
+        case "chatTag":
+          if (node.incomplete) break;
+          if (["Cite", "FileCite", "CodeBlock"].includes(node.name)) result.push(await staticNode(node));
+          else result.push({ kind: "tag", name: node.name, attributes: node.attributes, raw: node.raw,
+            children: await visit(node.children, layoutInlineChildren(node.name) || svgTags.has(node.name) ||
+              controlTags.has(node.name) && node.name !== "form" || ["Link", "Entity", "math"].includes(node.name)) });
           break;
-        case "tag":
-          if (child.incomplete) break;
-          if (["AppBlock", "script", "style"].includes(child.name)) {
-            result.push({ kind: "tag", name: child.name, attributes: child.attributes, children: [], raw: raw(child) });
-          } else if (["Cite", "FileCite", "CodeBlock"].includes(child.name)) {
-            const html = await fragment(child.source, true);
-            if (html) result.push({ kind: "text", value: "", fragment: fragments.push(html) - 1 });
+        case "chatControl": {
+          if (node.incomplete) break;
+          if (node.name === "if") {
+            result.push({ kind: "if", code: node.value, children: await visit(node.children, inline),
+              fallback: await visit(node.fallback, inline) });
           } else {
-            result.push({ kind: "tag", name: child.name, attributes: child.attributes, children: await visit(child.children,
-              parent === "svg" || child.name === "svg" ? "svg" : child.name) });
-          }
-          break;
-        case "if":
-          if (!child.directive.failed) result.push({ kind: "if", code: child.directive.expression,
-            children: await visit(child.children, parent), fallback: await visit(child.fallback, parent) });
-          break;
-        case "each": {
-          const binding = eachPattern(child.directive.expression);
-          if (binding && !child.directive.failed) {
-            result.push({ kind: "each", code: binding.expression, name: binding.name, index: binding.index,
-              children: await visit(child.children, parent) });
+            const binding = eachPattern(node.value);
+            if (binding) result.push({ kind: "each", code: binding.expression, name: binding.name, index: binding.index,
+              children: await visit(node.children, inline) });
           }
           break;
         }
+        default:
+          if ("children" in node && (node.type === "paragraph" && inline)) {
+            result.push(...await visit(node.children));
+          } else if ("children" in node && isDynamic(node, new Map())) {
+            const name = node.type === "heading" ? `h${node.depth}` : node.type === "list" ? node.ordered ? "ol" : "ul" :
+              markdownElements[node.type as keyof typeof markdownElements];
+            if (!name) result.push(...await visit(node.children));
+            else {
+              const href = node.type === "link" ? webUrl(node.url) : undefined;
+              result.push({ kind: "tag", name: `markdown:${name}`, attributes: href ? { href } : {},
+                children: await visit(node.children) });
+            }
+          } else result.push(await staticNode(node));
       }
     }
     return result;
   }
-  return { nodes: await visit(nodes), fragments };
+  return { nodes: await visit([...plan.definitions, plan.node]), fragments };
 }
 
 export function widgetSource(program: WidgetNode[]) {

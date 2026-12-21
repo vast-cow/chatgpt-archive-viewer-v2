@@ -142,6 +142,16 @@ function view(parent: Element | DocumentFragment, svg?: { scope: string }, group
       }
     },
     tag(name: string, a: Values, children: (builder: WidgetView) => void, raw?: string) {
+      if (/^markdown:(?:p|em|strong|del|blockquote|li|table|tr|td|a|h[1-6]|[ou]l)$/.test(name)) {
+        const element = document.createElement(name.slice("markdown:".length));
+        if (element instanceof HTMLAnchorElement && typeof a.href === "string") {
+          element.href = a.href;
+          element.rel = "noreferrer";
+        }
+        children(child(element));
+        parent.append(element);
+        return;
+      }
       if (name === "svg" || svg && svgTags.has(name)) {
         const scope = svg ?? { scope: `widget-svg-${++svgIndex}` };
         const element = document.createElementNS(svgNS, name);

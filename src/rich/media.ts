@@ -1,8 +1,8 @@
 import { english } from "../client/labels.ts";
 import { escapeHtml as h } from "../templates/html.ts";
 import { label } from "../templates/shared.ts";
-import type { LegacyToken, RichTag } from "./parser.ts";
-import { mediaTags } from "./parser.ts";
+import type { ChatTag, ChatToken } from "./syntax.ts";
+import { mediaTags } from "./markup.ts";
 import { webUrl } from "./references.ts";
 import { attributesOf } from "./template.ts";
 import { record } from "./values.ts";
@@ -127,7 +127,7 @@ function terms(value: unknown): string[] {
   return term ? [term] : [];
 }
 
-function parts(node: LegacyToken) { return node.payload.split(""); }
+function parts(node: ChatToken) { return node.payload.split(""); }
 
 function matching(resources: MediaResource[], kind: string, claims: string[], query: string[], allowUnique: boolean) {
   const candidates = resources.filter((r) => r.kind === kind);
@@ -173,12 +173,12 @@ function deduplicate(items: MediaItem[]) {
   return [...unique.values()];
 }
 
-export function renderMedia(node: RichTag | LegacyToken, ctx: MediaContext) {
-  if (node.type === "tag" && !mediaTags.has(node.name)) return;
-  const attrs = node.type === "tag" ? attributesOf(node) : {};
-  const fields = node.type === "token" ? parts(node) : [];
+export function renderMedia(node: ChatTag | ChatToken, ctx: MediaContext) {
+  if (node.type === "chatTag" && !mediaTags.has(node.name)) return;
+  const attrs = node.type === "chatTag" ? attributesOf(node) : {};
+  const fields = node.type === "chatToken" ? parts(node) : [];
   const payload = record(json(fields[0] ?? ""));
-  const kind = node.type === "tag" ? node.name === "MapWidgetV2" ? "places" : "images" :
+  const kind = node.type === "chatTag" ? node.name === "MapWidgetV2" ? "places" : "images" :
     node.name === "i" ? "images" : Object.hasOwn(mediaKinds, node.name) ? mediaKinds[node.name] : undefined;
   if (!kind || node.name === "url") return;
   const role = kindLabel[kind as keyof typeof kindLabel];
@@ -186,7 +186,7 @@ export function renderMedia(node: RichTag | LegacyToken, ctx: MediaContext) {
   const queries = terms(attrs.query ?? payload.query);
   const identifiers = [node.source, ...key(attrs.ref), ...key(payload.selections), ...fields.filter((field) => /^turn\d+\w+\d+$/i.test(field))];
   let rows: MediaItem[] = [];
-  let groups = matching(ctx.media, kind, identifiers, queries, node.type === "token" && ctx.uniqueToken(node.name));
+  let groups = matching(ctx.media, kind, identifiers, queries, node.type === "chatToken" && ctx.uniqueToken(node.name));
   if (!groups.length && kind === "product") {
     const title = str(payload.product_name) ?? str(list(json(fields[0] ?? ""))[1]);
     groups = matching(ctx.media, "products", identifiers, title ? [title] : [], false)
@@ -202,7 +202,7 @@ export function renderMedia(node: RichTag | LegacyToken, ctx: MediaContext) {
     });
     groups = [];
   } else if (node.name === "businesses_map") rows = fields.map((field) => mediaItem(json(field)));
-  else if (node.type === "tag") {
+  else if (node.type === "chatTag") {
     const direct = mediaItem({ ...attrs, image_url: attrs.src ?? attrs.url ?? attrs.ref, asset_pointer: attrs.asset_pointer ?? attrs.ref });
     if (direct.image || direct.pointer || direct.description || direct.name) rows.push(direct);
   } else if (node.name === "product") rows = [mediaItem(payload)];
@@ -213,7 +213,7 @@ export function renderMedia(node: RichTag | LegacyToken, ctx: MediaContext) {
     rows = [{ name: fields[0], url: webUrl(fields[1]), keys: [] }];
   }
   const archived = groups.flatMap((group) => group.items);
-  if (node.type === "tag" && kind === "images" && identifiers.length > 1) {
+  if (node.type === "chatTag" && kind === "images" && identifiers.length > 1) {
     const referenced = ctx.media.flatMap((group) => group.items)
       .filter((item) => item.keys.some((id) => identifiers.slice(1).includes(id)));
     rows.push(...referenced);

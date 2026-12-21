@@ -3,8 +3,7 @@ import { archiveUrl } from "../archive/route.ts";
 import { pathSegment } from "../archive/types.ts";
 import type { CodeExcerpt, Conversation, Message, PullRequest } from "../archive/types.ts";
 import { english } from "../client/labels.ts";
-import { markdownCodeRanges, parseMarkdown, renderMarkdown, titleText } from "../markdown/markdown.ts";
-import type { MarkdownFragments } from "../markdown/markdown.ts";
+import { analyzeMarkdown, parseMarkdown, renderMarkdown, titleText } from "../markdown/markdown.ts";
 import { mathInsertions, mathMarker } from "../markdown/math-fragments.ts";
 import type { MathInsertion, MathRequest } from "../markdown/math-fragments.ts";
 import type { Renderers } from "../markdown/renderers.ts";
@@ -111,16 +110,21 @@ export async function renderConversation(
       const file = local ?? byArchivePath.get(name) ?? byArchivePath.get(name + ".dat") ?? byName.get(name);
       return file?.file ? { href: publicPath(base, "/attachments/" + file.file), image: Boolean(file.image), name: file.name } : undefined;
     };
-    async function markdown(source: string, scope: string, fragments?: MarkdownFragments) {
+    async function markdown(source: string, scope: string) {
       if (!source.trim()) return { html: "", text: source, headings: "", code: "" };
-      const parsed = parseMarkdown({ id: scope, filename: permalink(id), body: source }, warn, fragments);
-      const html = await renderMarkdown(parsed, renderers, warn, deferMath, localAttachment, permalink, fragments);
+      const parsed = parseMarkdown({ id: scope, filename: permalink(id), body: source }, warn);
+      const html = await renderMarkdown(parsed, renderers, warn, deferMath, localAttachment, permalink);
       return { html, text: parsed.search.body, headings: parsed.search.headings, code: parsed.search.code };
     }
 
     const content = conversation.source === "chatgpt" && message.role === "assistant"
       ? await renderRich(message.markdown, {
-        scope: id, markdown, protectedRanges: markdownCodeRanges, references: message.references ?? [], permalink,
+        scope: id, references: message.references ?? [], permalink,
+        markdown: async (tree, scope, output, inline) => {
+          const parsed = analyzeMarkdown({ id: scope, filename: permalink(id), body: message.markdown }, tree, warn, output);
+          const html = await renderMarkdown(parsed, renderers, warn, deferMath, localAttachment, permalink, undefined, output, inline);
+          return { html, text: parsed.search.body, headings: parsed.search.headings, code: parsed.search.code };
+        },
         media: message.media ?? [], mediaPage: publicPath(base, "/media.html"), widgetPage: publicPath(base, "/widget.html"),
         attachment: localAttachment,
         math: (source, display) => deferMath({ source, display, location: permalink(id), fallback: `<code>${h(source)}</code>` }),

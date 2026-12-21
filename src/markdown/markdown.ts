@@ -1,5 +1,6 @@
 import type { Element, Root as HtmlRoot } from "hast";
 import type { Nodes, Root } from "mdast";
+import type { ChatNode } from "../rich/syntax.ts";
 import type { Handler } from "mdast-util-to-hast";
 import { unified } from "unified";
 import remarkParse from "remark-parse";
@@ -40,6 +41,19 @@ function renderFragments(value: string, fragments?: MarkdownFragments) {
   return escapeHtml(value).replace(fragmentPattern, (slot) => fragments?.get(slot)?.html ?? slot);
 }
 
+export interface RenderedNode {
+  html: string;
+  text: string;
+  headings: string;
+  code: string;
+}
+
+export type NodeOutput = ReadonlyMap<ChatNode, RenderedNode>;
+
+export function isChatNode(node: Nodes): node is ChatNode {
+  return node.type === "chatTag" || node.type === "chatToken" || node.type === "chatExpression" || node.type === "chatControl";
+}
+
 export interface ParsedMarkdown {
   source: MarkdownSource;
   tree: Root;
@@ -48,7 +62,7 @@ export interface ParsedMarkdown {
 
 export function* walk(node: Nodes): Generator<Nodes> {
   yield node;
-  if ("children" in node) {
+  if ("children" in node && !isChatNode(node)) {
     for (const child of node.children) yield* walk(child);
   }
 }
@@ -78,11 +92,12 @@ export function titleText(source: string) {
   return { text: text + after, html: html + escapeHtml(after) };
 }
 
-function plainText(node: Nodes, includeMath = false): string {
+function plainText(node: Nodes, includeMath = false, output?: NodeOutput): string {
+  if (isChatNode(node)) return output?.get(node)?.text ?? "";
   if (node.type === "text" || node.type === "inlineCode" || (includeMath && node.type === "blogMath")) return node.value;
   if (node.type === "image" || node.type === "imageReference") return node.alt ?? "";
   if (node.type === "break" || node.type === "blogMath" || node.type === "html") return " ";
-  if ("children" in node) return node.children.map((child) => plainText(child, includeMath))
+  if ("children" in node) return node.children.map((child) => plainText(child, includeMath, output))
     .join("depth" in node || ["paragraph", "tableCell", "emphasis", "strong", "delete", "link", "linkReference"].includes(node.type) ? "" : " ");
   return "";
 }
@@ -113,6 +128,12 @@ function reportFence(filename: string, node: Extract<Nodes, { type: "code" }>, l
 export function parseMarkdown(source: MarkdownSource, warn = console.warn, fragments?: MarkdownFragments): ParsedMarkdown {
   const tree = parser.parse(source.body);
   normalizeTree(tree);
+  return analyzeMarkdown(source, tree, warn, undefined, fragments);
+}
+
+export function analyzeMarkdown(
+  source: MarkdownSource, tree: Root, warn: (message: string) => void, output?: NodeOutput, fragments?: MarkdownFragments,
+): ParsedMarkdown {
   const lines = source.body.split(/\r\n?|\n/);
   const headingSearch: string[] = [];
   const code: string[] = [];
@@ -120,9 +141,14 @@ export function parseMarkdown(source: MarkdownSource, warn = console.warn, fragm
   const anchors = new Set<string>();
 
   for (const node of walk(tree)) {
+    if (isChatNode(node)) {
+      const rendered = output?.get(node);
+      if (rendered?.headings) headingSearch.push(rendered.headings);
+      if (rendered?.code) code.push(rendered.code);
+    }
     if (node.type === "heading") {
-      const label = project(plainText(node, true), fragments).trim();
-      const searchLabel = project(plainText(node), fragments).trim();
+      const label = project(plainText(node, true, output), fragments).trim();
+      const searchLabel = project(plainText(node, false, output), fragments).trim();
       if (searchLabel) headingSearch.push(searchLabel);
       const slug = label.toLowerCase().replace(/[^\p{L}\p{M}\p{N}\s_-]/gu, "")
         .trim().replace(/\s+/g, "-") || "section";
@@ -142,7 +168,7 @@ export function parseMarkdown(source: MarkdownSource, warn = console.warn, fragm
     }
   }
 
-  return { source, tree, search: { headings: headingSearch.join("\n"), body: [project(plainText(tree), fragments), ...recovered].filter(Boolean).join(" "), code: code.join("\n") } };
+  return { source, tree, search: { headings: headingSearch.join("\n"), body: [project(plainText(tree, false, output), fragments), ...recovered].filter(Boolean).join(" "), code: code.join("\n") } };
 }
 
 const archiveLink = /^(?:sandbox:\/|(?:sediment|file-service):\/\/)/i;
@@ -256,7 +282,7 @@ const wrap = (className: string, html: string) => `<div class="${className}">${h
 export async function renderMarkdown(
   markdown: ParsedMarkdown, renderers: Renderers, warn: (message: string) => void,
   deferMath: (request: Omit<MathRequest, "warningIndex">) => string, attachment?: LocalAttachment,
-  permalink?: (anchor: string) => string, fragments?: MarkdownFragments,
+  permalink?: (anchor: string) => string, fragments?: MarkdownFragments, output?: NodeOutput, inline = false,
 ): Promise<string> {
   const { source: { id, filename }, tree } = markdown;
   const rendered = new Map<Nodes, string>();
@@ -300,6 +326,7 @@ export async function renderMarkdown(
   }
 
   const generated: Handler = (_state, node) => ({ type: "raw", value: rendered.get(node as Nodes) ?? "" });
+  const rich: Handler = (_state, node) => ({ type: "raw", value: output?.get(node as ChatNode)?.html ?? "" });
   const processor = unified()
     .use(remarkRehype, {
       clobberPrefix: `${id}-`,
@@ -325,6 +352,13 @@ export async function renderMarkdown(
             return { type: "element", tagName: "p", properties: {}, children: state.all(node) };
           }) satisfies Handler,
         }),
+        ...(inline && tree.children.length === 1 && tree.children[0].type === "paragraph" && {
+          paragraph: ((state, node) => state.all(node)) satisfies Handler,
+        }),
+        chatTag: rich,
+        chatToken: rich,
+        chatExpression: rich,
+        chatControl: rich,
         code: generated,
         blogMath: generated,
         inlineCode: (_state, node) => ({

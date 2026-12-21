@@ -10,7 +10,7 @@ const implementation = [
   "src/client/labels.ts", "src/templates/html.ts", "src/templates/shared.ts",
   "package-lock.json",
 ];
-const libraries = ["mermaid", "rehype-stringify", "remark-gfm", "remark-parse", "remark-rehype", "shiki", "unified"];
+const libraries = ["mdast-util-from-markdown", "mermaid", "micromark", "rehype-stringify", "remark-gfm", "remark-parse", "remark-rehype", "shiki", "unified"];
 const filenamePattern = /^[a-f0-9]{64}\.json$/;
 
 function digest(value: string | Buffer) {
@@ -36,6 +36,7 @@ async function atomicWrite(path: string, contents: string, work: string) {
 }
 
 export async function openRenderCache(root: string, directory: string, base: URL, refresh: boolean, work: string) {
+  // Include the assistant syntax extension and the modules it uses to resolve and render nodes.
   const rich = (await readdir(join(root, "src/rich"))).filter((name) => name.endsWith(".ts")).sort();
   const sources = await Promise.all([...implementation, ...rich.map((name) => `src/rich/${name}`)].map(async (file) => digest(await readFile(join(root, file)))));
   const versions = await Promise.all(libraries.map(async (name) =>
