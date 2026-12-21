@@ -13,6 +13,8 @@ import { record } from "./values.ts";
 import { renderChart } from "./chart.ts";
 import { svgAttributes, svgTags } from "./svg.ts";
 import { attributesOf, materialize, structure } from "./template.ts";
+import { planWidgets, widgetProgram } from "./widget.ts";
+import { bindingTags } from "./widget-tags.ts";
 import { webUrl } from "./references.ts";
 
 export interface RenderedRich {
@@ -31,6 +33,7 @@ export interface RichContext extends Omit<MediaContext, "uniqueToken"> {
   references: Reference[];
   permalink: (anchor: string) => string;
   scope: string;
+  widgetPage: string;
 }
 
 const empty = { html: "", text: "", headings: "", code: "" };
@@ -104,7 +107,7 @@ function citations(node: RichTag | LegacyToken, ctx: RichContext) {
 
 const isBlock = (node: Exclude<RichNode, { type: "text" }>) =>
   node.type === "token" ? mediaToken(node.name) || node.name === "genui" && Object.hasOwn(record(json(node.payload)), "map_widget") : node.type === "tag" && (["CodeBlock", "WritingBlock", "svg", "Chart"].includes(node.name) ||
-    mediaTags.has(node.name) || layoutBlock(node.name) || node.name === "math" && attributesOf(node).display === true);
+    bindingTags.has(node.name) || mediaTags.has(node.name) || layoutBlock(node.name) || node.name === "math" && attributesOf(node).display === true);
 
 function renderSvg(node: RichTag, scope: string) {
   const text: string[] = [];
@@ -140,7 +143,10 @@ export async function renderRich(source: string, ctx: RichContext): Promise<Rend
   if (!richCandidate.test(source)) return ctx.markdown(source, ctx.scope);
   const parsed = parseRich(source, ctx.protectedRanges(source));
   if (!parsed.some((node) => node.type === "tag" || node.type === "token")) return ctx.markdown(source, ctx.scope);
-  const nodes = materialize(structure(parsed));
+  const template = structure(parsed);
+  const widgets = planWidgets(template);
+  const consumed = new Set([...widgets.values()].flatMap((widget) => widget.definitions));
+  const nodes = materialize(template).filter((node) => node.type !== "expression" || !consumed.has(node.start));
   let prefix = "archiverichplaceholder";
   while (source.includes(prefix)) prefix += "x";
   let serial = 0;
@@ -156,7 +162,7 @@ export async function renderRich(source: string, ctx: RichContext): Promise<Rend
 
   async function renderNodes(children: RichNode[], scope: string, inline = false, parent?: string): Promise<RenderedRich> {
     let markdown = "";
-    const slots = new Map<string, RenderedRich & { block: boolean }>();
+    const slots = new Map<string, RenderedRich & { block: boolean; source: string }>();
     const extraHeadings: string[] = [];
     const extraCode: string[] = [];
     for (const node of children) {
@@ -165,9 +171,29 @@ export async function renderRich(source: string, ctx: RichContext): Promise<Rend
         continue;
       }
       const slot = `${prefix}${++serial}end`;
-      const rendered = await renderNode(node, `${scope}-rich-${serial}`, parent);
-      const block = isBlock(node);
-      slots.set(slot, { ...rendered, block });
+      const key = `${scope}-rich-${serial}`;
+      const rendered = await renderNode(node, key, parent);
+      const widget = parent === undefined && node.type === "tag" ? widgets.get(node.start) : undefined;
+      if (widget) {
+        const { nodes, fragments } = await widgetProgram(widget.nodes, async (source, inline) => {
+          const tokens = parseRich(source);
+          if (tokens.length === 1 && (tokens[0].type === "token" || tokens[0].type === "tag" &&
+              ["Cite", "FileCite", "CodeBlock"].includes(tokens[0].name))) return (await renderNode(tokens[0], key + "-citation")).html;
+          const fragment = await ctx.markdown(source, key + "-static-" + ++serial);
+          return inline ? fragment.html.replace(/^<p>([^]*?)<\/p>$/, "$1") : fragment.html;
+        });
+        rendered.html = `<section class="rich-widget" data-widget-page="${h(ctx.widgetPage)}">
+  <p class="rich-widget-warning" data-i18n="widgetWarning">${english.widgetWarning}</p>
+  <div class="rich-widget-actions"><button type="button" hidden data-widget-reset data-i18n="widgetReset">${english.widgetReset}</button></div>
+  <p hidden class="rich-widget-error" role="status"></p>
+  <div class="rich-widget-output"></div>
+  <div class="rich-widget-fallback">${rendered.html}</div>
+  <template class="rich-widget-program">${h(JSON.stringify(nodes))}</template>${
+    fragments.map((html) => `<template class="rich-widget-fragment">${html}</template>`).join("")}
+</section>`;
+      }
+      const block = Boolean(widget) || isBlock(node);
+      slots.set(slot, { ...rendered, block, source: node.source });
       const atLineStart = /(?:^|\n)[ \t]*(?:>[ \t]*)*$/.test(markdown);
       const quote = /(?:^|\n)([ \t]*(?:>[ \t]*)+)$/.exec(markdown)?.[1] ?? "";
       markdown += block ? `${atLineStart ? "" : "\n\n"}${slot}\n${quote}\n${quote}` : slot;
@@ -230,6 +256,13 @@ export async function renderRich(source: string, ctx: RichContext): Promise<Rend
       const source = node.children.map((child) => child.type === "text" ? child.value : child.source)
         .join("").replace(/^\r?\n|\r?\n[ \t]*$/g, "");
       return { ...empty, code: source, html: await ctx.code(source, attribute(a, "language")) };
+    }
+    if (bindingTags.has(node.name)) {
+      if (["script", "style", "link", "img"].includes(node.name)) return { ...empty };
+      const attributes = attributesOf(node);
+      const children = node.name === "AppBlock" ? empty : await renderNodes(node.children, scope, true, node.name);
+      const text = children.text.trim() || display(attributes.title ?? attributes.label ?? attributes.placeholder);
+      return { ...children, text, html: text ? `<div class="rich-control-fallback">${children.html || h(text)}</div>` : "" };
     }
     if (node.name === "svg") return renderSvg(node, scope);
     if (node.name === "Chart") {

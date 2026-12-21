@@ -1,3 +1,4 @@
+import { bindingTags, scriptTags } from "./widget-tags.ts";
 import { svgTags } from "./svg.ts";
 import { layoutTags } from "./layout.ts";
 
@@ -32,9 +33,9 @@ export interface LegacyToken {
 }
 
 const inlineTags = new Set(["Cite", "FileCite", "Link", "Entity", "FollowUp"]);
-const rawTags = new Set(["CodeBlock"]);
+const rawTags = new Set(["CodeBlock", "AppBlock", "script", "style"]);
 export const mediaTags = new Set(["AsyncImage", "AsyncImageGroup", "MapWidgetV2"]);
-const tags = new Set([...inlineTags, ...rawTags, ...layoutTags, ...mediaTags, "WritingBlock", "math", "Chart"]);
+const tags = new Set([...inlineTags, ...rawTags, ...layoutTags, ...mediaTags, ...bindingTags, "WritingBlock", "math", "Chart"]);
 export const richCandidate = /[<]|\{@body\b/;
 
 function quotedEnd(source: string, start: number): number {
@@ -51,14 +52,39 @@ function quotedEnd(source: string, start: number): number {
   return -1;
 }
 
+function regexpEnd(source: string, start: number) {
+  let inClass = false;
+  for (let i = start + 1; i < source.length; i++) {
+    const char = source[i];
+    if (char === "\\") i++;
+    else if (char === "[") inClass = true;
+    else if (char === "]") inClass = false;
+    else if (char === "\n" || char === "\r") return -1;
+    else if (char === "/" && !inClass) return i + 1;
+  }
+  return -1;
+}
+
 export function expressionEnd(source: string, start: number): number {
   let depth = 1;
+  const closingDirective = /^\/(?:if|each)(?=\s|})/.test(source.slice(start + 1, start + 8));
   for (let i = start + 1; i < source.length; i++) {
     const char = source[i];
     if (char === '"' || char === "'" || char === "`") {
       const end = quotedEnd(source, i);
       if (end < 0) return -1;
       i = end - 1;
+    } else if (char === "/" && source[i + 1] === "/") {
+      const end = source.indexOf("\n", i + 2);
+      if (end < 0) return -1;
+      i = end;
+    } else if (char === "/" && source[i + 1] === "*") {
+      const end = source.indexOf("*/", i + 2);
+      if (end < 0) return -1;
+      i = end + 1;
+    } else if (char === "/" && !(closingDirective && i === start + 1) && /(?:[=(:,;!?&|{\[]|\b(?:return|throw|case|yield))\s*$/.test(source.slice(Math.max(start, i - 60), i))) {
+      const end = regexpEnd(source, i);
+      if (end > i) i = end - 1;
     } else if (char === "{") depth++;
     else if (char === "}" && --depth === 0) return i + 1;
   }
@@ -72,9 +98,9 @@ function matchAt(pattern: RegExp, source: string, start: number) {
   return pattern.exec(source)?.[0];
 }
 
-function openingTag(source: string, start: number, svg: boolean) {
+function openingTag(source: string, start: number, svg: boolean, widget: boolean) {
   const name = matchAt(namePattern, source, start + 1);
-  if (!name || !(tags.has(name) || (svg ? svgTags.has(name) : name === "svg")) || !/[\s/>]/.test(source[start + 1 + name.length] ?? "")) return;
+  if (!name || scriptTags.has(name) && !widget || !(tags.has(name) || (svg ? svgTags.has(name) : name === "svg")) || !/[\s/>]/.test(source[start + 1 + name.length] ?? "")) return;
   const attributes: Attributes = Object.create(null);
   let i = start + name.length + 1;
   for (;;) {
@@ -128,6 +154,33 @@ function codeSpanEnd(source: string, start: number) {
   return start + run.length;
 }
 
+function fenceEnd(source: string, start: number) {
+  const opening = matchAt(/(?:`{3,}|~{3,})/y, source, start);
+  if (!opening) return;
+  const startOfLine = source.lastIndexOf("\n", start - 1) + 1;
+  if (!/^[ \t]*(?:>[ \t]*)*$/.test(source.slice(startOfLine, start))) return;
+  const endOfLine = source.indexOf("\n", start + opening.length);
+  if (endOfLine < 0) return source.length;
+  if (opening[0] === "`" && source.slice(start + opening.length, endOfLine).includes("`")) return;
+  const closing = /^[ \t]*(?:>[ \t]*)*(`{3,}|~{3,})[ \t]*\r?$/gm;
+  closing.lastIndex = endOfLine + 1;
+  for (let candidate = closing.exec(source); candidate; candidate = closing.exec(source)) {
+    if (candidate[1][0] === opening[0] && candidate[1].length >= opening.length) return closing.lastIndex;
+  }
+  return source.length;
+}
+
+function mathSpanEnd(source: string, start: number) {
+  const opening = source.slice(start, start + 2);
+  const closing = opening === "\\(" ? "\\)" : opening === "\\[" ? "\\]" : opening === "$$" ? "$$" : undefined;
+  if (!closing) return;
+  let end = source.indexOf(closing, start + 2);
+  while (end > start && closing[0] === "\\" && source[end - 1] === "\\") {
+    end = source.indexOf(closing, end + 2);
+  }
+  if (end > start + 2 && (opening !== "\\(" || !source.slice(start + 2, end).includes("\n"))) return end + 2;
+}
+
 const marker = /([\w]+)(?:([^]*))?/y;
 const closing = /<\/([a-zA-Z][\w:-]*)\s*>/y;
 
@@ -156,13 +209,23 @@ export function parseRich(source: string, protectedRanges: { start: number; end:
       i = range.end - 1;
       continue;
     }
+    if (stack.length && (source[i] === "\\" || source[i] === "$")) {
+      const end = mathSpanEnd(source, i);
+      if (end !== undefined) {
+        i = end - 1;
+        continue;
+      }
+    }
     if (source[i] === "\\") {
       if (["<", "", "\\", "{"].includes(source[i + 1])) i++;
       continue;
     }
-    if (source[i] === "`" && stack.length) {
-      i = codeSpanEnd(source, i) - 1;
-      continue;
+    if ((source[i] === "`" || source[i] === "~") && stack.length) {
+      const fence = fenceEnd(source, i);
+      if (fence !== undefined || source[i] === "`") {
+        i = (fence ?? codeSpanEnd(source, i)) - 1;
+        continue;
+      }
     }
     if (source[i] === "") {
       marker.lastIndex = i;
@@ -176,7 +239,7 @@ export function parseRich(source: string, protectedRanges: { start: number; end:
     }
     if (source[i] === "{") {
       const command = /^(?:@body|#each|#if|:else|\/if|\/each)(?=\s|})/.exec(source.slice(i + 1))?.[0];
-      if (command || stack.some(({ tag }) => layoutTags.has(tag.name) || tag.name === "svg")) {
+      if (command || stack.some(({ tag }) => layoutTags.has(tag.name) || bindingTags.has(tag.name) || tag.name === "svg")) {
         const end = expressionEnd(source, i);
         if (end > i) {
           const name = (command?.replace(/^[@#:]/, "") ?? "value") as RichExpression["name"];
@@ -190,6 +253,13 @@ export function parseRich(source: string, protectedRanges: { start: number; end:
       }
     }
     if (source[i] !== "<") continue;
+    if (stack.length) {
+      const autolink = matchAt(/<https?:\/\/[^<>\s]+>/iy, source, i);
+      if (autolink) {
+        i += autolink.length - 1;
+        continue;
+      }
+    }
     closing.lastIndex = i;
     const end = closing.exec(source);
     if (end) {
@@ -204,7 +274,8 @@ export function parseRich(source: string, protectedRanges: { start: number; end:
       i = cursor - 1;
       continue;
     }
-    const open = openingTag(source, i, stack.some(({ tag }) => tag.name === "svg"));
+    const open = openingTag(source, i, stack.some(({ tag }) => tag.name === "svg"),
+      stack.some(({ tag }) => layoutTags.has(tag.name) || bindingTags.has(tag.name)));
     if (!open || stack.length >= 64) continue;
     flush(i);
     const tag: RichTag = { type: "tag", name: open.name, attributes: open.attributes, children: [],
@@ -218,7 +289,7 @@ export function parseRich(source: string, protectedRanges: { start: number; end:
         cursor = stop + open.name.length + 3;
         tag.source = source.slice(i, cursor);
       } else tag.incomplete = true;
-    } else if (!open.selfClosing && !["Cite", "FileCite", "FollowUp", "divider", "spacer", "icon", "Chart"].includes(open.name)) {
+    } else if (!open.selfClosing && !["Cite", "FileCite", "FollowUp", "divider", "spacer", "icon", "Chart", "img", "link", "input"].includes(open.name)) {
       stack.push({ tag, parent: nodes, openingEnd: open.end });
       nodes = tag.children;
     }

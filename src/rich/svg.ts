@@ -1,7 +1,7 @@
 import { escapeHtml as h } from "../templates/html.ts";
 
 export const svgTags = new Set([
-  "svg", "g", "defs", "symbol", "use", "title", "desc", "text", "tspan", "textPath", "path", "rect", "circle",
+  "svg", "g", "defs", "symbol", "use", "image", "title", "desc", "text", "tspan", "textPath", "path", "rect", "circle",
   "ellipse", "polygon", "polyline", "line", "linearGradient", "radialGradient", "stop", "clipPath", "mask",
   "marker", "pattern", "filter", "feGaussianBlur", "feOffset", "feFlood", "feComposite", "feMerge", "feMergeNode",
   "feColorMatrix", "feBlend", "feDropShadow",
@@ -26,18 +26,18 @@ function normalize(key: string) {
   return attributeNames.has(key) ? key : key.replace(/[A-Z]/g, (char) => "-" + char.toLowerCase());
 }
 
-function svgValue(key: string, value: unknown, scope: string) {
+function svgValue(key: string, value: unknown, scope: string, inWidget: boolean) {
   if (typeof value !== "string" && typeof value !== "number") return;
   const text = String(value);
   if (key === "id") return /^[\w.-]+$/.test(text) ? `${scope}-${text}` : undefined;
-  if (key === "href" || key === "xlink:href") return /^#[\w.-]+$/.test(text) ? `#${scope}-${text.slice(1)}` : undefined;
+  if (key === "href" || key === "xlink:href") return /^#[\w.-]+$/.test(text) ? `#${scope}-${text.slice(1)}` : inWidget ? text : undefined;
   const local = /^url\(\s*#([\w.-]+)\s*\)$/.exec(text);
   if (local) return `url(#${scope}-${local[1]})`;
-  if (/[;<>\\]|url\s*\(/i.test(text)) return;
+  if (!inWidget && /[;<>\\]|url\s*\(/i.test(text)) return;
   return text;
 }
 
-export function svgAttributes(input: Record<string, unknown>, scope: string) {
+export function svgAttributes(input: Record<string, unknown>, scope: string, inWidget = false) {
   const attributes: string[] = [];
   const styles: string[] = [];
   for (const [rawKey, value] of Object.entries(input)) {
@@ -47,14 +47,14 @@ export function svgAttributes(input: Record<string, unknown>, scope: string) {
         : value && typeof value === "object" ? Object.entries(value) : [];
       for (const [name, property] of candidates) {
         const key = normalize(name.trim());
-        const text = cssNames.has(key) ? svgValue(key, typeof property === "string" ? property.trim() : property, scope) : undefined;
+        const text = cssNames.has(key) ? svgValue(key, typeof property === "string" ? property.trim() : property, scope, inWidget) : undefined;
         if (text !== undefined) styles.push(`${key}:${text}`);
       }
       continue;
     }
     const key = normalize(rawKey);
     if (!attributeNames.has(key)) continue;
-    const text = svgValue(key, value, scope);
+    const text = svgValue(key, value, scope, inWidget);
     if (text !== undefined) attributes.push(`${key === "xlink:href" ? "href" : key}="${h(text)}"`);
   }
   if (styles.length) attributes.push(`style="${h(styles.join(";"))}"`);

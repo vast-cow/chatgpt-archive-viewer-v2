@@ -451,3 +451,21 @@ dialog::backdrop { background: var(--backdrop); }
 .rich-media img.rich-media-image { object-fit: contain; max-height: 22rem; }
 .rich-media-detail, .rich-media-status { display: block; font-size: .87em; color: var(--muted); }
 .rich-media-price { display: block; font-weight: 650; }
+
+.rich-widget {
+  min-width: 0;
+  margin-block: 1rem;
+  border: 1px solid var(--line);
+  border-radius: .75rem;
+  padding: .75rem;
+  background: var(--surface);
+}
+.rich-widget .rich-widget-warning { font-size: .84rem; color: var(--muted); margin: 0 0 .35rem; }
+.rich-widget-actions { display: flex; justify-content: flex-end; }
+.rich-widget-frame { display: block; width: 100%; border: 0; }
+.rich-widget-error { font-size: .88rem; color: var(--caution); overflow-wrap: anywhere; }
+.rich-widget-review { margin-top: .75rem; padding: .65rem; border: 1px solid var(--line); border-radius: .45rem; }
+.rich-widget-review h4 { margin: 0 0 .4rem; }
+.rich-widget-review textarea { display: block; width: 100%; color: var(--ink); background: var(--panel); margin-block: .25rem .5rem; }
+.rich-widget-review button { margin-inline-end: .35rem; }
+.rich-widget-review a { display: block; overflow-wrap: anywhere; margin-block: .25rem; }

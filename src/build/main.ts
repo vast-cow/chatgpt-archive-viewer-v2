@@ -1,6 +1,6 @@
 import { build } from "esbuild";
 import { createHash } from "node:crypto";
-import { copyFile, lstat, mkdir, mkdtemp, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import { cp, copyFile, lstat, mkdir, mkdtemp, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { availableParallelism } from "node:os";
 import { fileURLToPath } from "node:url";
@@ -19,6 +19,7 @@ import { buildRuns, streamShards } from "../search/merge.ts";
 import { cleanSearchCache, segmentBatches } from "../search/segmentation.ts";
 import { searchKinds } from "../search/types.ts";
 import type { SearchDocument } from "../search/types.ts";
+import { widgetPage } from "../templates/widget.ts";
 import { mediaPage } from "../templates/media.ts";
 import { archiveShell } from "../templates/pages.ts";
 import { publishAttachments, resolveAttachments } from "./attachments.ts";
@@ -50,9 +51,12 @@ async function writeAssets(directory: string, listData: ListData, bodyMap: strin
   const writes = await Promise.allSettled([
     copyFile(join(root, "src/styles/site.css"), join(assets, "site.css")),
     writeFile(join(directory, "media.html"), mediaPage()),
+    writeFile(join(directory, "widget.html"), widgetPage()),
+    copyFile(join(root, "src/styles/widget.css"), join(assets, "widget.css")),
+    writeWidgetMathAssets(assets),
     build({
-      absWorkingDir: root, entryPoints: ["src/client/rich-media.ts"], bundle: true, format: "iife",
-      platform: "browser", target, outfile: join(assets, "rich-media.js"), minify: true, logLevel: "warning",
+      absWorkingDir: root, entryPoints: { "rich-media": "src/client/rich-media.ts", widget: "src/client/widget-frame.ts" }, bundle: true, format: "iife",
+      platform: "browser", target, outdir: assets, minify: true, logLevel: "warning",
     }),
     build({
       absWorkingDir: root, entryPoints: { site: "src/client/site.ts", "search-worker": "src/client/search-worker.ts" },
@@ -74,6 +78,25 @@ async function writeAssets(directory: string, listData: ListData, bodyMap: strin
     }),
     copyFile(join(icuSource, "icu_capi.wasm"), join(icu, "icu_capi.wasm")),
     copyFile(join(icuSource, "LICENSE"), join(icu, "LICENSE.txt")),
+  ]);
+  for (const write of writes) if (write.status === "rejected") throw write.reason;
+}
+
+async function writeWidgetMathAssets(assets: string) {
+  const source = dirname(fileURLToPath(import.meta.resolve("mathjax")));
+  const fontSource = dirname(mathFontPackage);
+  const target = join(assets, "widget-math");
+  const fonts = join(target, "output", "fonts", "mathjax-newcm");
+  await Promise.all([
+    mkdir(join(target, "input"), { recursive: true }),
+    mkdir(fonts, { recursive: true }),
+  ]);
+  const writes = await Promise.allSettled([
+    ...["startup.js", "core.js", "input/tex.js", "output/svg.js", "LICENSE"].map((file) =>
+      copyFile(join(source, file), join(target, file))),
+    cp(join(source, "input", "tex"), join(target, "input", "tex"), { recursive: true }),
+    copyFile(join(fontSource, "svg.js"), join(fonts, "svg.js")),
+    cp(join(fontSource, "svg"), join(fonts, "svg"), { recursive: true }),
   ]);
   for (const write of writes) if (write.status === "rejected") throw write.reason;
 }

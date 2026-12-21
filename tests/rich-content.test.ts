@@ -7,7 +7,7 @@ import { createRenderers } from "../src/markdown/renderers.ts";
 
 const files = { resolve: (_id: string, name: string) => ({ name }), forMessage: () => [] } as unknown as Attachments;
 
-export async function renderRichFixture(assistant: string, metadata: object = {}, user = "<Cite ref='user-example'/>") {
+async function renderRichFixture(assistant: string, metadata: object = {}, user = "<Cite ref='user-example'/>") {
   const conversation = restoreChatGPT({
     id: "synthetic", current_node: "assistant",
     mapping: {
@@ -190,4 +190,40 @@ test("restores media from metadata, handles older tokens, and keeps useful fallb
   assert.match(result.html, /class="rich-citation"[^>]*>Source label<\/a>/);
   assert.match(result.search.body, /An export without pixels[\s\S]*Second place[\s\S]*Synthetic gadget/);
   assert.doesNotMatch(result.search.body, /turn0|internal-value|unavailable_widget|AsyncImage/);
+});
+
+
+test("keeps nested fenced widget examples inert across blank lines", async () => {
+  const result = await renderRichFixture([
+    '<box gap={2}>',
+    '  Here is an example.',
+    '',
+    '  ```html',
+    '  <AppBlock title="Example only">',
+    '',
+    '  <script>throw new Error("must stay inert");</script>',
+    '  </AppBlock>',
+    '  ```',
+    '  <text>Visible after the example</text>',
+    '</box>',
+  ].join("\n"));
+  assert.doesNotMatch(result.html, /<section class="rich-widget"|<script>/);
+  assert.match(result.search.code, /must stay inert/);
+  assert.match(result.search.body, /Visible after the example/);
+});
+
+test("keeps rich placeholders out of adjacent HTML, link targets and TeX", async () => {
+  const result = await renderRichFixture([
+    '<box gap={3}>',
+    '  <UnknownLogo src="https://example.test/logo"/>',
+    '  <Link url="https://example.test/destination" title="Visible destination"/>',
+    '  <text>The formula is \\(e=\\lim_{n\\to\\infty}(1+1/n)^n\\).</text>',
+    '  <text>Reference URL: <https://{region}.example.test>.</text>',
+    '</box>',
+  ].join("\n"));
+  assert.match(result.html, /href="https:\/\/example.test\/destination"[^>]*>Visible destination<\/a>/);
+  assert.match(result.html, /UnknownLogo/);
+  assert.ok(result.requests.some(({ source }) => source.includes("\\lim_{n\\to\\infty}")));
+  assert.doesNotMatch(result.html, /archiverichplaceholder/);
+  assert.match(result.search.body, /Visible destination/);
 });

@@ -1,3 +1,4 @@
+import { mountWidgets } from "./widgets.ts";
 import { archiveUrl, parseArchiveRoute } from "../archive/route.ts";
 import type { ArchiveRoute } from "../archive/route.ts";
 import { archiveBase, hasNewArchive, loadConversation } from "./archive-data.ts";
@@ -44,6 +45,7 @@ export function setupArchive(translate: (key: Label) => string, localize: (root:
   let ready = false;
   let pending: AbortController | undefined;
   let branches: ReturnType<typeof setupBranches> | undefined;
+  let stopWidgets: (() => void) | undefined;
   let mathStyles: Promise<void> | undefined;
 
   history.scrollRestoration = "manual";
@@ -134,6 +136,8 @@ export function setupArchive(translate: (key: Label) => string, localize: (root:
     pending?.abort();
     pending = undefined;
     branches = undefined;
+    stopWidgets?.();
+    stopWidgets = undefined;
     ready = false;
     if (diagram.open) diagram.close();
     document.title = siteTitle;
@@ -160,6 +164,7 @@ export function setupArchive(translate: (key: Label) => string, localize: (root:
         document.title = `${body.title} · ${siteTitle}`;
         localize(main);
         branches = setupBranches(main, clearAnchor);
+        stopWidgets = mountWidgets(main, translate);
         updatePermalinks();
       } else {
         showMessage("notFound", "notFoundDetail");

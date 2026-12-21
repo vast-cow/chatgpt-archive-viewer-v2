@@ -22,10 +22,22 @@ export interface MarkdownSource {
   body: string;
 }
 
-export type MarkdownFragments = ReadonlyMap<string, { html: string; text: string; block: boolean }>;
+export type MarkdownFragments = ReadonlyMap<string, { html: string; text: string; block: boolean; source: string }>;
 const fragmentPattern = /archiverichplaceholderx*\d+end/g;
 function project(value: string, fragments?: MarkdownFragments) {
   return fragments ? value.replace(fragmentPattern, (slot) => fragments.get(slot)?.text ?? slot) : value;
+}
+
+function recover(value: string, fragments?: MarkdownFragments) {
+  return fragments ? value.replace(fragmentPattern, (slot) => fragments.get(slot)?.source ?? slot) : value;
+}
+
+function hasRich(value: string, fragments?: MarkdownFragments) {
+  return Boolean(fragments && [...value.matchAll(fragmentPattern)].some(([slot]) => fragments.has(slot)));
+}
+
+function renderFragments(value: string, fragments?: MarkdownFragments) {
+  return escapeHtml(value).replace(fragmentPattern, (slot) => fragments?.get(slot)?.html ?? slot);
 }
 
 export interface ParsedMarkdown {
@@ -75,6 +87,12 @@ function plainText(node: Nodes, includeMath = false): string {
   return "";
 }
 
+function fencedAt(node: Extract<Nodes, { type: "code" }>, lines: string[]) {
+  if (!node.position) return false;
+  const { line, column } = node.position.start;
+  return /^(?:`{3,}|~{3,})/.test((lines[line - 1] ?? "").slice(column - 1));
+}
+
 function reportFence(filename: string, node: Extract<Nodes, { type: "code" }>, lines: string[], warn: (message: string) => void) {
   if (!node.position) return;
   const { start, end } = node.position;
@@ -98,6 +116,7 @@ export function parseMarkdown(source: MarkdownSource, warn = console.warn, fragm
   const lines = source.body.split(/\r\n?|\n/);
   const headingSearch: string[] = [];
   const code: string[] = [];
+  const recovered: string[] = [];
   const anchors = new Set<string>();
 
   for (const node of walk(tree)) {
@@ -114,11 +133,16 @@ export function parseMarkdown(source: MarkdownSource, warn = console.warn, fragm
     }
     if (node.type === "code") {
       reportFence(source.filename, node, lines, warn);
-      if (node.lang?.toLowerCase() !== "mermaid") code.push(node.value);
+      if (hasRich(node.value, fragments) && !fencedAt(node, lines)) {
+        recovered.push(...[...node.value.matchAll(fragmentPattern)].map(([slot]) => fragments?.get(slot)?.text ?? ""));
+      } else if (node.lang?.toLowerCase() !== "mermaid") code.push(recover(node.value, fragments));
+    }
+    if (node.type === "html" && hasRich(node.value, fragments)) {
+      recovered.push(...[...node.value.matchAll(fragmentPattern)].map(([slot]) => fragments?.get(slot)?.text ?? ""));
     }
   }
 
-  return { source, tree, search: { headings: headingSearch.join("\n"), body: project(plainText(tree), fragments), code: code.join("\n") } };
+  return { source, tree, search: { headings: headingSearch.join("\n"), body: [project(plainText(tree), fragments), ...recovered].filter(Boolean).join(" "), code: code.join("\n") } };
 }
 
 const archiveLink = /^(?:sandbox:\/|(?:sediment|file-service):\/\/)/i;
@@ -140,12 +164,18 @@ function plainLinkText(node: Element) {
   return node.children.map((child) => child.type === "text" ? child.value : "").join("");
 }
 
-function prepareHtml(tree: HtmlRoot, scope: string, attachment?: LocalAttachment, permalink?: (anchor: string) => string) {
+function prepareHtml(tree: HtmlRoot, scope: string, attachment?: LocalAttachment, permalink?: (anchor: string) => string, fragments?: MarkdownFragments) {
   function process(parent: HtmlRoot | Element) {
     for (let index = 0; index < parent.children.length; index++) {
       const node = parent.children[index];
       if (node.type !== "element") continue;
       const { properties } = node;
+      if (fragments) {
+        for (const key of ["href", "src", "title", "alt"]) {
+          const value = properties[key];
+          if (typeof value === "string") properties[key] = recover(value, fragments);
+        }
+      }
       if (node.tagName === "a" && typeof properties.href === "string") {
         const href = properties.href;
         const local = attachment?.(href);
@@ -231,6 +261,7 @@ export async function renderMarkdown(
   const { source: { id, filename }, tree } = markdown;
   const rendered = new Map<Nodes, string>();
   let diagram = 0;
+  let lines: string[] | undefined;
 
   for (const node of walk(tree)) {
     if (node.type !== "blogMath" && node.type !== "code") continue;
@@ -238,26 +269,33 @@ export async function renderMarkdown(
     const location = `${filename}:${line}`;
     if (node.type === "blogMath") {
       rendered.set(node, deferMath({
-        source: node.value.trim(), display: node.display, location,
-        fallback: `<code>${escapeHtml(node.value)}</code>`,
+        source: recover(node.value, fragments).trim(), display: node.display, location,
+        fallback: `<code>${escapeHtml(recover(node.value, fragments))}</code>`,
       }));
+      continue;
+    }
+    const source = recover(node.value, fragments);
+    if (hasRich(node.value, fragments) && !fencedAt(node, lines ??= markdown.source.body.split(/\r\n?|\n/))) {
+      // In a rich container, Markdown can read indented layout children as
+      // an indented code block after their original tags become placeholders.
+      rendered.set(node, `<div class="rich-recovered">${renderFragments(node.value, fragments)}</div>`);
       continue;
     }
     try {
       let html: string;
       if (node.lang?.toLowerCase() === "mermaid") {
-        const svg = await renderers.diagram(node.value, `${id}-diagram-${++diagram}`);
+        const svg = await renderers.diagram(source, `${id}-diagram-${++diagram}`);
         html = `<figure class="diagram"><div class="diagram-scroll" tabindex="0">${svg}</div>
 <button type="button" class="js-only diagram-zoom" data-i18n="zoomDiagram">Zoom diagram</button>
-<details><summary data-i18n="diagramSource">Diagram source</summary><pre><code>${escapeHtml(node.value)}</code></pre></details></figure>`;
+<details><summary data-i18n="diagramSource">Diagram source</summary><pre><code>${escapeHtml(source)}</code></pre></details></figure>`;
       } else {
-        const code = await renderers.code(node.value, node.lang ?? "");
+        const code = await renderers.code(source, node.lang ?? "");
         html = wrap("code-block", `<button type="button" class="js-only copy-code" data-i18n="copyCode">Copy code</button>${code}`);
       }
       rendered.set(node, html);
     } catch (error) {
       warn(`${location}: ${error instanceof Error ? error.message : String(error)}`);
-      rendered.set(node, `<pre><code>${escapeHtml(node.value)}</code></pre>`);
+      rendered.set(node, `<pre><code>${escapeHtml(source)}</code></pre>`);
     }
   }
 
@@ -273,10 +311,10 @@ export async function renderMarkdown(
         ...(fragments && {
           text: ((_state, node) => {
             const text: string = node.type === "text" ? node.value : "";
-            if (!Array.from(text.matchAll(fragmentPattern)).some(([slot]) => fragments.has(slot))) {
+            if (!hasRich(text, fragments)) {
               return { type: "text", value: text };
             }
-            const value = escapeHtml(text).replace(fragmentPattern, (slot) => fragments.get(slot)?.html ?? slot);
+            const value = renderFragments(text, fragments);
             return { type: "raw", value };
           }) satisfies Handler,
           paragraph: ((state, node) => {
@@ -289,7 +327,11 @@ export async function renderMarkdown(
         }),
         code: generated,
         blogMath: generated,
-        html: (_state, node) => ({ type: "text", value: node.value }),
+        inlineCode: (_state, node) => ({
+          type: "element", tagName: "code", properties: {}, children: [{ type: "text", value: recover(node.value, fragments) }],
+        }),
+        html: (_state, node) => hasRich(node.value, fragments)
+          ? { type: "raw", value: renderFragments(node.value, fragments) } : { type: "text", value: node.value },
         blogCallout: (state, node) => ({
           type: "element", tagName: "aside",
           properties: { className: ["callout", `callout-${node.kind}`] },
@@ -301,7 +343,7 @@ export async function renderMarkdown(
         }),
       },
     })
-    .use(() => (root: HtmlRoot) => prepareHtml(root, id, attachment, permalink))
+    .use(() => (root: HtmlRoot) => prepareHtml(root, id, attachment, permalink, fragments))
     .use(rehypeStringify, { allowDangerousHtml: true });
   return processor.stringify(await processor.run(tree));
 }

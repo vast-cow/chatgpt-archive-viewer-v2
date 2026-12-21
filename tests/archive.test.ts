@@ -278,7 +278,9 @@ test("the fixture conversations build with stable sources, static math and equiv
   assert.match(result.stdout, /Output JSON: [\d.]+ MiB before compression · [\d.]+ MiB gzip · [\d.]+% reduction\./);
   const files = await readdir(output);
   const outputFiles = await readdir(output, { recursive: true });
-  assert.deepEqual(outputFiles.filter((file) => file.endsWith(".html")), ["index.html"]);
+  // Conversation routes use the SPA shell. The only other HTML documents
+  // are the dedicated sandbox entry points for media and widgets.
+  assert.deepEqual(outputFiles.filter((file) => file.endsWith(".html")).sort(), ["index.html", "media.html", "widget.html"]);
   assert.ok(outputFiles.every((file) => !file.endsWith(".json")));
   for (const [directory, count, filename] of [
     ["bodies", conversations.length, /^([a-f0-9]{64})\.json\.gz$/],

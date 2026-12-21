@@ -13,3 +13,17 @@ The build renders charts and SVG from saved data. Charts include an expandable d
 The build-time expression grammar accepts literal values, local declarations, property reads, selected numeric and string operations, conditions, repetitions, and template literals. Expressions outside that grammar leave a readable fallback and the original text available for inspection.
 
 Media components use saved attachments and exported metadata where available. Remote image previews load through a separate page with a no-referrer policy. Image queries, names, prices, locations, and saved destinations remain visible when the export lacks a retrievable image or service response. Location links use the saved URL or coordinates. The viewer does not query a product catalog or run an image search to fill gaps in the archive.
+
+## Interactive widgets
+
+Interactive widgets run automatically when they enter the viewport. Archived JavaScript can send widget contents and any entered values to external services. Each widget runs in its own sandboxed iframe with an opaque origin. The viewer sends the iframe its widget template and rendered fragments, and the iframe uses a dedicated page with its own policy. Ordinary Markdown code and scripts remain inert. Restarting a widget clears its state. Switching conversations removes the old widget frames.
+
+The runtime supports state and memo hooks, control handlers, template expressions and scripts, and AppBlock bindings and update callbacks. **Review generated message** shows the text that a widget proposes for a new turn and lets you copy it. This feature does not call ChatGPT. External requests remain subject to browser rules such as CORS and mixed content. Exported widgets that depend on ChatGPT-only APIs or missing payloads may show an error with the original text available for inspection.
+
+The sandbox and separate execution document follow the [iframe sandbox rules](https://developer.mozilla.org/en-US/docs/Web/HTML/Reference/Elements/iframe#sandbox) and the [Content Security Policy inheritance rules](https://www.w3.org/TR/CSP3/#security-inherit-csp).
+
+## Archive coverage
+
+The archive scan found rich markup or a legacy marker in about 10,800 of 21,861 ChatGPT conversations. The rendered conventions include cards and standalone boxes, SVG drawings, charts, media results, and interactive controls. The viewer also handles the legacy citation forms embedded in `genui`.
+
+An unresolved reference identifier remains available on its badge and in the original message. Product offers, image results, map markers, and charts can only be reconstructed from the values and URLs present in the export. Proprietary learning widgets and service-backed `dil` payloads that only identify a hosted component cannot be replayed. Pronunciation and forecast markers can fall back to saved text or metadata when their original playable or interactive content is missing. Unknown or truncated markers and expressions that fail in the browser remain inspectable in the original message.
