@@ -119,7 +119,9 @@ test("evaluates static templates, SVG gradients, math and data-backed charts", a
     '<text x={i * 10} y={20}>{`${entry.name} ${i + 1}`}</text>{/each}</svg>',
     '{#if width >= 50 && vals.length === 2}<text>Wide</text>{:else}<text>Hidden wide fallback</text>{/if}',
     '{#if false}<text>Hidden disabled</text>{:else}<text>{width > 99 ? "Chosen" : "Other"}</text>{/if}',
-    '<box width={`${vals[0].size / width * 100}%`} background={vals[0].size > 10 ? "#0369a1" : "#aaa"} />',
+    '  {#each vals as value}',
+    '    <box width={`${value.size / width * 100}%`} background={value.size > 10 ? "#0369a1" : "#aaa"} />',
+    '  {/each}',
     '<math display value={String.raw`\\frac{1}{2}`}/>',
     '<Chart content={{chartType:"line", meta:{title:"Trend", description:"Measured values"}, xKey:"period", xAxisLabel:"Period", yAxisLabel:"Count", series:[{dataKey:"n",label:"Cases",valueSuffix:" units"}], data:[{period:"First",n:3},{period:"Second",n:6}], annotations:[{y:4,label:"Target"}]}}/>',
     '<Chart content={{chartType:"bar", layout:"horizontal", xKey:"category", data:[{category:"Left",n:3},{category:"Right",n:5}]}}/>',
@@ -132,6 +134,8 @@ test("evaluates static templates, SVG gradients, math and data-backed charts", a
   assert.doesNotMatch(result.html, /<rect[^>]*onclick/);
   assert.match(result.html, /<text x="10" y="20">Large 2<\/text>/);
   assert.match(result.html, /width:20%/);
+  assert.match(result.html, /width:90%/);
+  assert.doesNotMatch(result.html, /archiverichplaceholder/);
   assert.match(result.html, /background-color:#0369a1/);
   assert.equal(result.requests[0]?.source, "\\frac{1}{2}");
   assert.match(result.html, /rich-chart-annotation[^>]*>[\s\S]*Target<\/text>/);

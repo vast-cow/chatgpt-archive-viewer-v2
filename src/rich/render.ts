@@ -122,6 +122,18 @@ function renderSvg(node: RichTag, scope: string) {
   return { ...empty, html: child(node, false), text: text.join(" ") };
 }
 
+function componentMarkdown(source: string, slots: MarkdownFragments) {
+  const lines = source.trimEnd().split("\n");
+  const indents = lines.filter((line) => line.trim()).map((line) => /^[ \t]*/.exec(line)![0].length);
+  const common = indents.length ? indents.reduce((a, b) => Math.min(a, b)) : 0;
+  return lines.map((line) => {
+    const stripped = line.replace(/^[ \t]+/, (indent) => indent.slice(common));
+    const candidate = stripped.trimStart();
+    const marker = /^archiverichplaceholderx*\d+end/.exec(candidate)?.[0];
+    return marker && slots.get(marker)?.block ? candidate : stripped;
+  }).join("\n");
+}
+
 export async function renderRich(source: string, ctx: RichContext): Promise<RenderedRich> {
   if (!richCandidate.test(source)) return ctx.markdown(source, ctx.scope);
   const parsed = parseRich(source, ctx.protectedRanges(source));
@@ -151,7 +163,7 @@ export async function renderRich(source: string, ctx: RichContext): Promise<Rend
       if (rendered.headings) extraHeadings.push(rendered.headings);
       if (rendered.code) extraCode.push(rendered.code);
     }
-    const result = await ctx.markdown(markdown, scope, slots);
+    const result = await ctx.markdown(parent ? componentMarkdown(markdown, slots) : markdown, scope, slots);
     const html = result.html;
     return {
       html: inline ? html.replace(/^<p>([\s\S]*)<\/p>$/, (full, inner: string) =>
