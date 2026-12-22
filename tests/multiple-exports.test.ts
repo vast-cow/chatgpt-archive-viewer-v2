@@ -143,6 +143,7 @@ test("multiple exports preserve every page, isolate attachments, and update the 
   build(7, 6);
   const logs = build(13, 0);
   assert.match(logs, /Search segmentation chromium .*: 13 cached, 0 to segment/);
+  assert.match(logs, /Search segmentation icu4x .*: 13 cached, 0 to segment/);
 
   const encodedId = pathSegment(encoded.id);
   const literalId = pathSegment(literal.id);
@@ -198,6 +199,7 @@ test("multiple exports preserve every page, isolate attachments, and update the 
   assert.deepEqual(await searchFor("upperneedle"), []);
   assert.deepEqual(await searchFor("middleneedle"), [url("chatgpt/shared")]);
   assert.deepEqual(await searchFor("lowerneedle"), [url("chatgpt/shared~2")]);
+  assert.deepEqual((await readdir(join(cache, "search"))).sort(), ["chromium", "icu4x"]);
   for (const directory of ["render/conversations", "search/chromium", "search/icu4x"]) {
     assert.deepEqual((await readdir(join(cache, directory))).sort(), remaining.map((id) => digest(id) + ".json").sort());
   }
