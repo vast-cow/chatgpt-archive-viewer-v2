@@ -15,7 +15,7 @@ import { collectPostings, intersectPostings, restoreIndex } from "../src/search/
 import type { ConversationDetails, SearchManifest } from "../src/search/types.ts";
 import { chatRecord, createBuildFixture, readBody, readGzip } from "./build-fixture.ts";
 
-const browserConfig = { ...search, browsers: { chrome: true, chromium: false, firefox: false, webkitgtk: false } };
+const browserConfig = { ...search, browsers: { chrome: false, chromium: true, firefox: false, webkitgtk: false } };
 const base = "/private/exports/";
 const digest = (value: string) => createHash("sha256").update(value).digest("hex");
 
@@ -142,7 +142,7 @@ test("multiple exports preserve every page, isolate attachments, and update the 
   assets("Middle attachment"));
   build(7, 6);
   const logs = build(13, 0);
-  assert.match(logs, /Search segmentation chrome .*: 13 cached, 0 to segment/);
+  assert.match(logs, /Search segmentation chromium .*: 13 cached, 0 to segment/);
 
   const encodedId = pathSegment(encoded.id);
   const literalId = pathSegment(literal.id);
@@ -198,7 +198,7 @@ test("multiple exports preserve every page, isolate attachments, and update the 
   assert.deepEqual(await searchFor("upperneedle"), []);
   assert.deepEqual(await searchFor("middleneedle"), [url("chatgpt/shared")]);
   assert.deepEqual(await searchFor("lowerneedle"), [url("chatgpt/shared~2")]);
-  for (const directory of ["render/conversations", "search/chrome", "search/icu4x"]) {
+  for (const directory of ["render/conversations", "search/chromium", "search/icu4x"]) {
     assert.deepEqual((await readdir(join(cache, directory))).sort(), remaining.map((id) => digest(id) + ".json").sort());
   }
   build(6, 0);

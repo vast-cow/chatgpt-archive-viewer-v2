@@ -8,7 +8,7 @@ import { test } from "node:test";
 import { search } from "../site.config.ts";
 import { chatRecord, createBuildFixture, bodyHash, readBody, readGzip } from "./build-fixture.ts";
 
-const oneBrowser = { ...search, browsers: { chrome: true, chromium: false, firefox: false, webkitgtk: false } };
+const oneBrowser = { ...search, browsers: { chrome: false, chromium: true, firefox: false, webkitgtk: false } };
 
 test("render cache tracks conversation and attachment changes independently of layout and search", { timeout: 90_000 }, async (t) => {
   const fixture = await createBuildFixture(t);
